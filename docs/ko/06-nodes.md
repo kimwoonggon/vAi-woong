@@ -1,6 +1,6 @@
 # 제공 노드들
 
-빌트인 노드 31종. 개념은 [노드(Node)](03-usage/node.md)를, 새 노드를 만드는 법은 [커스텀 노드와 커널](contributing/nodes.md)을 참조하세요.
+빌트인 노드 32종. 개념은 [노드(Node)](03-usage/node.md)를, 새 노드를 만드는 법은 [커스텀 노드와 커널](contributing/nodes.md)을 참조하세요.
 
 ## 목록
 
@@ -32,6 +32,7 @@
 | [Rope](#rope) | rotary position embedding (half-split rotation) | `rope.comp` |
 | [RowGather](#rowgather) | take rows by index, as torch's in0[index] on the first axis | `row-gather.comp` |
 | [RowSliceScatter](#rowslicescatter) | write slices into rows, as torch.slice_scatter on dim 0 | — |
+| [ScatterReduce](#scatterreduce) | sum or mean of rows into segments, as torch.scatter_reduce on dim 0 into a zero tensor | `scatter-reduce.comp` |
 | [Slice](#slice) | Take a run of consecutive indices along one axis | `slice.comp` |
 | [TokenEmbedding](#tokenembedding) | token embedding, optionally fused with positional embedding | `token-embedding.comp` |
 | [TopKSampling](#topksampling) | row-wise top-k sampling, one kernel run as two passes | `topk-sampling.comp` |
@@ -1227,6 +1228,51 @@ write slices into rows, as torch.slice_scatter on dim 0
 in1 may be left out of a recording, and out0 then aliases in0 with nothing recorded.
 Rows move as bytes, so in0 and in1 share a dtype. The row starts are host state
 that the recorded copies bake in: setRowStarts re-records only when they change.
+
+---
+
+## ScatterReduce
+
+sum or mean of rows into segments, as torch.scatter_reduce on dim 0 into a zero tensor
+
+소스: [`vai/nodes/scatter-reduce.h`](../../vai/nodes/scatter-reduce.h)
+
+**시그니처**
+
+- 입력: in0 [N, d1, .., d(r-1)] fp32 or fp16 segments [S + 1 + N] uint32 bits in an F32 tensor: S + 1 offsets, then rows sorted by segment (vai::sparse::segmentsFromIndex)
+- 출력: out0 [S, d1, .., d(r-1)] sum: out0[s] = sum of in0[r] over the rows r of segment s mean: out0[s] = that sum / (count(s) + includeSelf), 0 when empty
+
+**슬롯**
+
+| 슬롯 | 종류 | 비고 |
+|---|---|---|
+| `in0` | input |  |
+| `segments` | input |  |
+| `out0` | output |  |
+
+**Config**
+
+| 필드 | 타입 | 기본값 | 설명 |
+|---|---|---|---|
+| `mean` | `bool` | `true` | false: sum |
+| `includeSelf` | `bool` | `true` | mean divides by count + 1 (torch's default; TRELLIS SparseDownsample) |
+
+**동작 및 제약**
+
+Segment s owns rows[off[s] .. off[s + 1]). S comes from the table's length
+and in0's rows, so a new voxel set only re-prepares. Rows add in table
+order in fp32, whatever the I/O dtypes, one thread per (segment, 4 columns):
+no atomics, and the same result on every run.
+
+includeSelf is torch's flag for the zero tensor scattered into: with it a
+mean also counts that zero, dividing by count + 1. TRELLIS SparseDownsample
+calls torch.scatter_reduce(zeros, reduce="mean") with the default
+include_self=True, so its pooled features are sum / (count + 1), not the
+plain mean. A sum is the same either way.
+
+**커널**
+
+- `vai/shaders/scatter-reduce.comp`
 
 ---
 

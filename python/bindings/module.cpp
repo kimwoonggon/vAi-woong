@@ -13,5 +13,6 @@ NB_MODULE(_pyvai, m)
     pyvai::bindSafetensors(m);
     pyvai::bindTokenizer(m);
     pyvai::bindImageProcessor(m);
+    pyvai::bindSparseGrid(m);
     pyvai::bindModels(m);
 }

@@ -21,6 +21,7 @@ from ._pyvai import (
     RowSliceScatterNode,
     IndexCopyNode,
     RowGatherNode,
+    ScatterReduceNode,
     TypeCastNode,
     # element-wise
     AddNode,
@@ -62,6 +63,7 @@ __all__ = [
     "RowSliceScatterNode",
     "IndexCopyNode",
     "RowGatherNode",
+    "ScatterReduceNode",
     "TypeCastNode",
     "AddNode",
     "MulNode",

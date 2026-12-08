@@ -15,6 +15,7 @@ void bindNeuralNet(nanobind::module_&);
 void bindSafetensors(nanobind::module_&);
 void bindTokenizer(nanobind::module_&);
 void bindImageProcessor(nanobind::module_&);
+void bindSparseGrid(nanobind::module_&);
 void bindModels(nanobind::module_&);
 
 }   // namespace pyvai

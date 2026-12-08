@@ -20,6 +20,8 @@ from ._pyvai import (
     ImageGeometry,
     Resize,
     Align,
+    sparse_segments,
+    sparse_downsample,
 )
 from .weights import Weights, TensorInfo
 from . import nodes
@@ -57,6 +59,8 @@ __all__ = [
     "ImageGeometry",
     "Resize",
     "Align",
+    "sparse_segments",
+    "sparse_downsample",
     "Weights",
     "TensorInfo",
     "nodes",
