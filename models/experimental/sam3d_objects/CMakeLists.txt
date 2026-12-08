@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.20)
+
+project(demo-sam3d-objects)
+
+# demo-sam3d-objects — SAM 3D Objects' geometry stage (condition, MoT flow, ss_decoder, pose)
+add_executable(${PROJECT_NAME}
+    demo.cpp
+)
+
+# The peak working set (GetProcessMemoryInfo)
+if(WIN32)
+    target_link_libraries(${PROJECT_NAME} psapi)
+endif()
