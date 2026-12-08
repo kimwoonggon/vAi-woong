@@ -87,6 +87,69 @@ void bindSparseGrid(nb::module_& m)
         "voxel). ScatterReduceNode(mean=True, include_self=True) over "
         "sparse_segments(parent, S) pools onto them; RowGatherNode by parent is "
         "SparseUpsample.");
+
+    m.def(
+        "sparse_neighbours",
+        [](nb::handle coords, int32_t kernel) {
+            const auto c = asCoords(coords, "sparse_neighbours");
+            std::vector<uint32_t> table;
+            try
+            {
+                table = vai::sparse::neighbours(c, kernel);
+            }
+            catch (const std::invalid_argument& e)
+            {
+                throw nb::value_error(e.what());
+            }
+            const size_t taps = size_t(kernel) * kernel * kernel;
+            return ownedNdarray(std::move(table), { c.size(), taps });
+        },
+        nb::arg("coords"),
+        nb::arg("kernel") = 3,
+        "SparseConv3dNode's neighbour table for distinct voxel coords [N, 3]: uint32 "
+        "[N, kernel^3], tap (i * kernel + j) * kernel + l holding the row of the voxel at "
+        "coords + (i, j, l) - kernel // 2, 0xFFFFFFFF where there is none (spconv's "
+        "[kD, kH, kW] weight order).");
+
+    m.def(
+        "sparse_dense_neighbours",
+        [](uint32_t d, uint32_t h, uint32_t w, int32_t kernel) {
+            std::vector<uint32_t> table;
+            try
+            {
+                table = vai::sparse::denseNeighbours(d, h, w, kernel);
+            }
+            catch (const std::invalid_argument& e)
+            {
+                throw nb::value_error(e.what());
+            }
+            const size_t taps = size_t(kernel) * kernel * kernel;
+            return ownedNdarray(std::move(table), { size_t(d) * h * w, taps });
+        },
+        nb::arg("d"),
+        nb::arg("h"),
+        nb::arg("w"),
+        nb::arg("kernel") = 3,
+        "The neighbour table of a full d x h x w grid in raster order, zero padded: "
+        "SparseConv3dNode over it is Conv3d(padding=kernel // 2) on a channel-last "
+        "[d * h * w, C] tensor.");
+
+    m.def(
+        "sparse_pixel_shuffle_3d_index",
+        [](uint32_t d, uint32_t h, uint32_t w, uint32_t factor) {
+            auto index = vai::sparse::pixelShuffle3dIndex(d, h, w, factor);
+            const size_t n = index.size();
+            return ownedNdarray(std::move(index), { n });
+        },
+        nb::arg("d"),
+        nb::arg("h"),
+        nb::arg("w"),
+        nb::arg("factor") = 2,
+        "RowGatherNode's index for TRELLIS pixel_shuffle_3d on a channel-last grid: "
+        "with the conv's output channels reordered sub-position major (new channel "
+        "s * C + c = old c * factor^3 + s), its [d*h*w, C * factor^3] output read as "
+        "[d*h*w * factor^3, C] rows and gathered by this index is the [factor*d, "
+        "factor*h, factor*w, C] grid in raster order.");
 }
 
 }   // namespace pyvai

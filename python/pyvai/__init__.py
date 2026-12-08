@@ -22,6 +22,9 @@ from ._pyvai import (
     Align,
     sparse_segments,
     sparse_downsample,
+    sparse_neighbours,
+    sparse_dense_neighbours,
+    sparse_pixel_shuffle_3d_index,
 )
 from .weights import Weights, TensorInfo
 from . import nodes
@@ -61,6 +64,9 @@ __all__ = [
     "Align",
     "sparse_segments",
     "sparse_downsample",
+    "sparse_neighbours",
+    "sparse_dense_neighbours",
+    "sparse_pixel_shuffle_3d_index",
     "Weights",
     "TensorInfo",
     "nodes",

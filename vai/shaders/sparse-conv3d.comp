@@ -1,0 +1,181 @@
+/*=============================================================================
+ sparse-conv3d.comp: submanifold sparse conv as an implicit GEMM
+     O[n, o] = bias[o] + sum_t sum_c I[nb[n, t], c] * W[o, t, c]  (+ R[n, o])
+     (a term with nb[n, t] >= N is 0: the voxel is absent)
+
+ - O (typeO, and the residual R), I (typeI), W / bias (typeW) are fp32 or fp16
+   through same-binding aliases; nb is uint32 (the bits of an F32 tensor).
+ - One workgroup (128 threads, 16 x 8) owns a BM = 64 voxel x BN = 16 * tN
+   channel tile of O. It walks the taps, and per tap the input channels in
+   BK = 32 blocks: the 64 voxels' neighbour rows for that tap are gathered
+   (zero where absent) into As[k][m] and the weight block into Bs[k][n], both
+   fp32, then each thread accumulates its TM = 8 voxels x tN channels in fp32.
+ - A tap none of the tile's voxels has is skipped (the table decides it, so
+   every thread agrees after the barrier).
+ - Requirements: Cin % 4 == 0 (vec4 loads of I and W rows).
+ - Dispatch (host): (ceil(N / 64), ceil(Cout / BN)).
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common/spec_constants.h"
+
+layout(local_size_x = 128) in;
+
+layout(constant_id = 0) const uint tN = 4;                   // output channels per thread (BN = 16 * tN)
+layout(constant_id = 1) const uint hasBias = 0;              // 1: bias[Cout]
+layout(constant_id = 2) const bool hasResidual = false;      // R [N, Cout] added last
+layout(constant_id = SPEC_ID_TYPE_O) const uint typeO = 0;   // O and R dtype
+layout(constant_id = SPEC_ID_TYPE_I) const uint typeI = 0;   // I dtype
+layout(constant_id = SPEC_ID_TYPE_W) const uint typeW = 0;   // W and bias dtype
+
+const uint BM = 64;
+const uint BK = 32;
+const uint BN = 16 * tN;
+const uint TM = 8;
+const uint AS_STRIDE = BM + 4;   // row pitch of As / Bs: +4 keeps vec4 reads aligned, shifts banks
+const uint BS_STRIDE = BN + 4;
+
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F32 { float bO_f32[]; };          // O [N, Cout]
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F16 { float16_t bO_f16[]; };
+//////////////////////////////////////////////////////////////////////////////
+layout(set = 0, binding = 1) readonly buffer I_BUF_F32 { vec4 bI_f32[]; };            // I [N, Cin]
+layout(set = 0, binding = 1) readonly buffer I_BUF_F16 { f16vec4 bI_f16[]; };
+//////////////////////////////////////////////////////////////////////////////
+layout(set = 0, binding = 2) readonly buffer NB_BUF { uint nb[]; };                   // [N, taps]
+//////////////////////////////////////////////////////////////////////////////
+layout(set = 0, binding = 3) readonly buffer W_BUF_F32 { vec4 bW_f32[]; };            // W [Cout, taps, Cin]
+layout(set = 0, binding = 3) readonly buffer W_BUF_F16 { f16vec4 bW_f16[]; };
+//////////////////////////////////////////////////////////////////////////////
+layout(set = 0, binding = 4) readonly buffer B_BUF_F32 { float bB_f32[]; };           // bias [Cout]
+layout(set = 0, binding = 4) readonly buffer B_BUF_F16 { float16_t bB_f16[]; };
+//////////////////////////////////////////////////////////////////////////////
+layout(set = 0, binding = 5) readonly buffer R_BUF_F32 { float bR_f32[]; };           // R [N, Cout]
+layout(set = 0, binding = 5) readonly buffer R_BUF_F16 { float16_t bR_f16[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint N;      // voxels
+    uint taps;   // table columns (27 for a 3x3x3 kernel)
+    uint Cin;
+    uint Cout;
+};
+
+shared float As[BK * AS_STRIDE];   // [k][m]: gathered input block
+shared float Bs[BK * BS_STRIDE];   // [k][n]: weight block
+shared uint nbS[BM];               // this tap's neighbour row per voxel of the tile
+shared uint anyLive[2];            // tap t has a voxel in the tile: [t % 2], zeroed one tap ahead
+
+vec4 readI(uint i4) { return typeI == DTYPE_F32 ? bI_f32[i4] : vec4(bI_f16[i4]); }
+vec4 readW(uint i4) { return typeW == DTYPE_F32 ? bW_f32[i4] : vec4(bW_f16[i4]); }
+float readBias(uint o) { return typeW == DTYPE_F32 ? bB_f32[o] : float(bB_f16[o]); }
+float readR(uint i) { return typeO == DTYPE_F32 ? bR_f32[i] : float(bR_f16[i]); }
+void writeO(uint i, float v) { if (typeO == DTYPE_F32) bO_f32[i] = v; else bO_f16[i] = float16_t(v); }
+
+void main()
+{
+    const uint tid = gl_LocalInvocationID.x;
+    const uint tx = tid % 16u;   // channel group: channels tx * tN ..
+    const uint ty = tid / 16u;   // voxel group: voxels ty * TM ..
+    const uint m0 = gl_WorkGroupID.x * BM;
+    const uint n0 = gl_WorkGroupID.y * BN;
+    const uint cin4 = Cin / 4u;
+
+    float acc[TM][tN];
+    [[unroll]] for (uint i = 0; i < TM; ++i)
+        [[unroll]] for (uint j = 0; j < tN; ++j)
+            acc[i][j] = 0.0;
+
+    if (tid == 0u)
+    {
+        anyLive[0] = 0u;
+        anyLive[1] = 0u;
+    }
+
+    for (uint t = 0; t < taps; ++t)
+    {
+        // Every read of the last tap's nbS and flag is done; tap t's flag was
+        // zeroed during tap t - 1, so it can take the ORs now.
+        barrier();
+        if (tid < BM)
+        {
+            const uint m = m0 + tid;
+            const uint row = m < N ? nb[m * taps + t] : 0xFFFFFFFFu;
+            nbS[tid] = row;
+            if (row < N)
+                atomicOr(anyLive[t & 1u], 1u);
+        }
+        if (tid == 0u)
+            anyLive[(t + 1u) & 1u] = 0u;
+        barrier();
+        if (anyLive[t & 1u] == 0u)
+            continue;   // uniform: every thread read the same shared word
+
+        for (uint c0 = 0; c0 < Cin; c0 += BK)
+        {
+            // A: BM x BK = 512 vec4, 4 per thread: voxel e / 8, channels (e % 8) * 4.
+            [[unroll]] for (uint it = 0; it < 4u; ++it)
+            {
+                const uint e = tid + it * 128u;
+                const uint m = e / 8u;
+                const uint k4 = e % 8u;
+                const uint row = nbS[m];
+                const uint c = c0 + k4 * 4u;
+                const vec4 v = (row < N && c < Cin) ? readI(row * cin4 + c / 4u) : vec4(0.0);
+                As[(k4 * 4u + 0u) * AS_STRIDE + m] = v.x;
+                As[(k4 * 4u + 1u) * AS_STRIDE + m] = v.y;
+                As[(k4 * 4u + 2u) * AS_STRIDE + m] = v.z;
+                As[(k4 * 4u + 3u) * AS_STRIDE + m] = v.w;
+            }
+            // B: BN x BK = BN * 8 vec4: output channel e / 8, channels (e % 8) * 4.
+            [[unroll]] for (uint it = 0; it < BN * 8u / 128u; ++it)
+            {
+                const uint e = tid + it * 128u;
+                const uint n = e / 8u;
+                const uint k4 = e % 8u;
+                const uint o = n0 + n;
+                const uint c = c0 + k4 * 4u;
+                const vec4 v = (o < Cout && c < Cin) ? readW((o * taps + t) * cin4 + c / 4u) : vec4(0.0);
+                Bs[(k4 * 4u + 0u) * BS_STRIDE + n] = v.x;
+                Bs[(k4 * 4u + 1u) * BS_STRIDE + n] = v.y;
+                Bs[(k4 * 4u + 2u) * BS_STRIDE + n] = v.z;
+                Bs[(k4 * 4u + 3u) * BS_STRIDE + n] = v.w;
+            }
+            barrier();
+
+            [[unroll]] for (uint k = 0; k < BK; ++k)
+            {
+                float a[TM];
+                float b[tN];
+                [[unroll]] for (uint i = 0; i < TM; ++i)
+                    a[i] = As[k * AS_STRIDE + ty * TM + i];
+                [[unroll]] for (uint j = 0; j < tN; ++j)
+                    b[j] = Bs[k * BS_STRIDE + tx * tN + j];
+                [[unroll]] for (uint i = 0; i < TM; ++i)
+                    [[unroll]] for (uint j = 0; j < tN; ++j)
+                        acc[i][j] = fma(a[i], b[j], acc[i][j]);
+            }
+            barrier();
+        }
+    }
+
+    [[unroll]] for (uint i = 0; i < TM; ++i)
+    {
+        const uint m = m0 + ty * TM + i;
+        if (m >= N)
+            continue;
+        [[unroll]] for (uint j = 0; j < tN; ++j)
+        {
+            const uint o = n0 + tx * tN + j;
+            if (o >= Cout)
+                continue;
+            float v = acc[i][j];
+            if (hasBias != 0u)
+                v += readBias(o);
+            if (hasResidual)
+                v += readR(m * Cout + o);
+            writeO(m * Cout + o, v);
+        }
+    }
+}

@@ -1,6 +1,6 @@
 # 제공 노드들
 
-빌트인 노드 32종. 개념은 [노드(Node)](03-usage/node.md)를, 새 노드를 만드는 법은 [커스텀 노드와 커널](contributing/nodes.md)을 참조하세요.
+빌트인 노드 33종. 개념은 [노드(Node)](03-usage/node.md)를, 새 노드를 만드는 법은 [커스텀 노드와 커널](contributing/nodes.md)을 참조하세요.
 
 ## 목록
 
@@ -34,6 +34,7 @@
 | [RowSliceScatter](#rowslicescatter) | write slices into rows, as torch.slice_scatter on dim 0 | — |
 | [ScatterReduce](#scatterreduce) | sum or mean of rows into segments, as torch.scatter_reduce on dim 0 into a zero tensor | `scatter-reduce.comp` |
 | [Slice](#slice) | Take a run of consecutive indices along one axis | `slice.comp` |
+| [SparseConv3d](#sparseconv3d) | submanifold sparse 3D convolution over a voxel set, as an implicit GEMM through a neighbour table | `sparse-conv3d.comp` |
 | [TokenEmbedding](#tokenembedding) | token embedding, optionally fused with positional embedding | `token-embedding.comp` |
 | [TopKSampling](#topksampling) | row-wise top-k sampling, one kernel run as two passes | `topk-sampling.comp` |
 | [TypeCast](#typecast) | Casts each tensor element to another dtype. | `cast.comp` |
@@ -1316,6 +1317,67 @@ path; the caller writes the same node either way.
 **커널**
 
 - `vai/shaders/slice.comp`
+
+---
+
+## SparseConv3d
+
+submanifold sparse 3D convolution over a voxel set, as an implicit GEMM through a neighbour table
+
+소스: [`vai/nodes/sparse-conv3d.h`](../../vai/nodes/sparse-conv3d.h)
+
+**시그니처**
+
+- 입력: in0 [N, inDim] fp32 or fp16, one row per voxel neighbours [N, taps] uint32 bits in an F32 tensor: the row of each tap's voxel, >= N (0xFFFFFFFF) when absent (vai::sparse::neighbours) residual [N, outDim] with acceptResidual, added last
+- 파라미터: weight [outDim, taps, inDim] (or [outDim, kD, kH, kW, inDim]) bias [outDim] optional: applied when the loader set it
+- 출력: out0 [N, outDim] out0[n, o] = bias[o] + sum_t sum_c in0[nb[n, t], c] * weight[o, t, c] (+ residual[n, o])
+
+**슬롯**
+
+| 슬롯 | 종류 | 비고 |
+|---|---|---|
+| `in0` | input |  |
+| `neighbours` | input |  |
+| `residual` | input |  |
+| `out0` | output |  |
+| `bias` | persistent |  |
+| `weight` | persistent |  |
+
+**Config**
+
+| 필드 | 타입 | 기본값 | 설명 |
+|---|---|---|---|
+| `inDim` | `uint32_t` | — |  |
+| `outDim` | `uint32_t` | — |  |
+| `acceptResidual` | `bool` | `false` | input "residual" [N, outDim], added after the bias |
+
+**동작 및 제약**
+
+Weight layout: spconv 2.x stores a SubMConv3d / SparseConv3d weight as
+[Cout, kD, kH, kW, Cin], which is this node's layout as-is (TRELLIS
+checkpoints: e.g. slat_decoder_mesh upsample.*.conv.weight [192, 3, 3, 3,
+768]). A torch Conv3d weight [Cout, Cin, kD, kH, kW] is permuted
+(0, 2, 3, 4, 1) into it. Tap t = (i * k + j) * k + l pairs with the voxel
+at coords + (i, j, l) - k / 2, the order vai::sparse::neighbours builds; a
+1x1x1 conv is taps = 1 with the identity table (or a Linear, same weight).
+
+Dense Conv3d (TRELLIS SparseStructureDecoder, 16^3 -> 64^3) runs on this
+node too: a channel-last [D * H * W, C] grid with
+vai::sparse::denseNeighbours as the table is Conv3d(padding = k / 2), and
+its pixel_shuffle_3d is a RowGather (vai::sparse::pixelShuffle3dIndex)
+after reordering the upsampling conv's output channels. No second kernel to
+keep; the table costs N * 27 * 4 bytes (28 MB at 64^3).
+
+The kernel (sparse-conv3d.comp) is a scalar shared-memory tiled GEMM for
+devices without cooperative matrices: a workgroup owns 64 voxels x 64 (or
+32, outDim <= 32) output channels and marches over taps x inDim in 32-channel
+blocks, gathering each block's input rows through the table. A tap none of
+its 64 voxels has is skipped. inDim must be a multiple of 4. Accumulation is
+fp32; fp16 operands are widened as they are staged.
+
+**커널**
+
+- `vai/shaders/sparse-conv3d.comp`
 
 ---
 

@@ -31,6 +31,7 @@ from ._pyvai import (
     ActivationNode,
     # vision
     ConvolutionNode,
+    SparseConv3dNode,
     MaxPool2dNode,
     AvgPool2dNode,
     NearestUpsampleNode,
@@ -71,6 +72,7 @@ __all__ = [
     "EleAffineNode",
     "ActivationNode",
     "ConvolutionNode",
+    "SparseConv3dNode",
     "MaxPool2dNode",
     "AvgPool2dNode",
     "NearestUpsampleNode",

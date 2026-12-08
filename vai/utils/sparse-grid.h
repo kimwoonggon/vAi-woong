@@ -86,6 +86,103 @@ inline Downsample downsample(const std::vector<Coord>& coords, int32_t factor)
     return out;
 }
 
+
+// SparseConv3d's neighbour table: [N, kernel^3] row indices, kNoRow where the
+// voxel is absent. Tap t = (i * kernel + j) * kernel + l reads the voxel at
+// coords[n] + (i, j, l) - kernel / 2 on (c0, c1, c2): the [kD, kH, kW] order of
+// an spconv SubMConv3d weight [Cout, kD, kH, kW, Cin] (and of a torch Conv3d
+// weight [Cout, Cin, kD, kH, kW] over a (D, H, W) grid), so tap t uses
+// weight[:, t, :]. Submanifold: the output voxels are the input voxels.
+inline std::vector<uint32_t> neighbours(const std::vector<Coord>& coords, int32_t kernel)
+{
+    if (kernel < 1 || kernel % 2 == 0)
+        throw std::invalid_argument("neighbours: kernel must be odd and >= 1");
+    const size_t n = coords.size();
+    const int32_t half = kernel / 2;
+    const uint32_t taps = uint32_t(kernel * kernel * kernel);
+    std::vector<uint32_t> table(n * taps, kNoRow);
+    if (n == 0)
+        return table;
+
+    // A sorted copy of the coordinates answers each lookup by binary search:
+    // no hashing to get wrong, and N log N for TRELLIS's tens of thousands.
+    std::vector<uint32_t> order(n);
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [&](uint32_t l, uint32_t r) { return coords[l] < coords[r]; });
+    for (size_t i = 1; i < n; ++i)
+        if (coords[order[i]] == coords[order[i - 1]])
+            throw std::invalid_argument("neighbours: duplicate voxel coordinates");
+
+    auto find = [&](const Coord& c) -> uint32_t {
+        auto it = std::lower_bound(order.begin(), order.end(), c, [&](uint32_t row, const Coord& key) {
+            return coords[row] < key;
+        });
+        return (it != order.end() && coords[*it] == c) ? *it : kNoRow;
+    };
+
+    for (size_t row = 0; row < n; ++row)
+    {
+        uint32_t t = 0;
+        for (int32_t i = -half; i <= half; ++i)
+            for (int32_t j = -half; j <= half; ++j)
+                for (int32_t l = -half; l <= half; ++l, ++t)
+                {
+                    const Coord c = { coords[row][0] + i, coords[row][1] + j, coords[row][2] + l };
+                    table[row * taps + t] = find(c);
+                }
+    }
+    return table;
+}
+
+// The neighbour table of a full D x H x W grid in raster order (row
+// (d * H + h) * W + w), zero padding at the border: SparseConv3d over it is a
+// dense Conv3d (padding kernel / 2) on a channel-last [D, H, W, C] tensor.
+inline std::vector<uint32_t> denseNeighbours(uint32_t D, uint32_t H, uint32_t W, int32_t kernel)
+{
+    if (kernel < 1 || kernel % 2 == 0)
+        throw std::invalid_argument("denseNeighbours: kernel must be odd and >= 1");
+    const int32_t half = kernel / 2;
+    const uint32_t taps = uint32_t(kernel * kernel * kernel);
+    std::vector<uint32_t> table(size_t(D) * H * W * taps, kNoRow);
+    size_t at = 0;
+    for (int32_t d = 0; d < int32_t(D); ++d)
+        for (int32_t h = 0; h < int32_t(H); ++h)
+            for (int32_t w = 0; w < int32_t(W); ++w)
+                for (int32_t i = d - half; i <= d + half; ++i)
+                    for (int32_t j = h - half; j <= h + half; ++j)
+                        for (int32_t l = w - half; l <= w + half; ++l, ++at)
+                        {
+                            const bool inside =
+                                i >= 0 && j >= 0 && l >= 0 && i < int32_t(D) && j < int32_t(H) && l < int32_t(W);
+                            if (inside)
+                                table[at] = uint32_t((i * int32_t(H) + j) * int32_t(W) + l);
+                        }
+    return table;
+}
+
+
+// RowGather's index for TRELLIS pixel_shuffle_3d on a channel-last grid. A conv
+// over the D x H x W grid writes C * f^3 channels; with its output channels
+// reordered sub-position major (new channel s * C + c holds old channel
+// c * f^3 + s, s = (a * f + b) * f + e), its output read as [D*H*W * f^3, C]
+// rows has voxel n's sub-position s at row n * f^3 + s, and gathering those rows
+// by this index gives the [fD, fH, fW, C] grid in raster order.
+inline std::vector<uint32_t> pixelShuffle3dIndex(uint32_t D, uint32_t H, uint32_t W, uint32_t f)
+{
+    const uint32_t f3 = f * f * f;
+    std::vector<uint32_t> index(size_t(D) * H * W * f3);
+    size_t at = 0;
+    for (uint32_t z = 0; z < D * f; ++z)
+        for (uint32_t y = 0; y < H * f; ++y)
+            for (uint32_t x = 0; x < W * f; ++x, ++at)
+            {
+                const uint32_t n = ((z / f) * H + y / f) * W + x / f;
+                const uint32_t s = ((z % f) * f + y % f) * f + x % f;
+                index[at] = n * f3 + s;
+            }
+    return index;
+}
+
 }   // namespace vai::sparse
 
 #endif   // VAI_UTILS_SPARSE_GRID_H
