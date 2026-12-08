@@ -183,6 +183,36 @@ inline std::vector<uint32_t> pixelShuffle3dIndex(uint32_t D, uint32_t H, uint32_
     return index;
 }
 
+
+// VarlenAttention's table for TRELLIS's swin windows
+// (sparse_windowed_scaled_dot_product_self_attention): voxel n sits in window
+// floor((coords[n] + shift) / windowSize), per axis; the non-empty windows, in
+// ascending (c0, c1, c2) window order, are the sets of a segment table
+// [S + 1 offsets, then the rows sorted by window, ascending within one].
+inline std::vector<uint32_t> windows(const std::vector<Coord>& coords, int32_t windowSize, const Coord& shift)
+{
+    if (windowSize < 1)
+        throw std::invalid_argument("windows: windowSize must be >= 1");
+    const size_t n = coords.size();
+    std::vector<Coord> window(n);
+    for (size_t i = 0; i < n; ++i)
+        for (int a = 0; a < 3; ++a)
+            window[i][a] = floorDiv(coords[i][a] + shift[a], windowSize);
+
+    std::vector<uint32_t> order(n);
+    std::iota(order.begin(), order.end(), 0u);
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t l, uint32_t r) { return window[l] < window[r]; });
+    std::vector<uint32_t> index(n);
+    uint32_t sets = 0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (i == 0 || window[order[i]] != window[order[i - 1]])
+            ++sets;
+        index[order[i]] = sets - 1;
+    }
+    return segmentsFromIndex(index, sets);
+}
+
 }   // namespace vai::sparse
 
 #endif   // VAI_UTILS_SPARSE_GRID_H

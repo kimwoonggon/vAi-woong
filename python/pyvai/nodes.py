@@ -47,6 +47,7 @@ from ._pyvai import (
     RopeNode,
     CacheManagerNode,
     AttentionNode,
+    VarlenAttentionNode,
     # output heads
     ArgmaxNode,
     TopKSamplingNode,
@@ -87,6 +88,7 @@ __all__ = [
     "RopeNode",
     "CacheManagerNode",
     "AttentionNode",
+    "VarlenAttentionNode",
     "ArgmaxNode",
     "TopKSamplingNode",
 ]

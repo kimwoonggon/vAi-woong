@@ -135,6 +135,29 @@ void bindSparseGrid(nb::module_& m)
         "[d * h * w, C] tensor.");
 
     m.def(
+        "sparse_windows",
+        [](nb::handle coords, int32_t window_size, std::array<int32_t, 3> shift) {
+            std::vector<uint32_t> table;
+            try
+            {
+                table = vai::sparse::windows(asCoords(coords, "sparse_windows"), window_size, shift);
+            }
+            catch (const std::invalid_argument& e)
+            {
+                throw nb::value_error(e.what());
+            }
+            const size_t n = table.size();
+            return ownedNdarray(std::move(table), { n });
+        },
+        nb::arg("coords"),
+        nb::arg("window_size"),
+        nb::arg("shift") = std::array<int32_t, 3>{ 0, 0, 0 },
+        "VarlenAttentionNode's `sequences` table for TRELLIS's swin windows over voxel "
+        "coords [N, 3]: voxel n is in window (coords[n] + shift) // window_size; the "
+        "non-empty windows in ascending order are the sets, as sparse_segments lays "
+        "them out (uint32 [S + 1 + N]).");
+
+    m.def(
         "sparse_pixel_shuffle_3d_index",
         [](uint32_t d, uint32_t h, uint32_t w, uint32_t factor) {
             auto index = vai::sparse::pixelShuffle3dIndex(d, h, w, factor);

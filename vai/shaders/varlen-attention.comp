@@ -1,0 +1,168 @@
+/*=============================================================================
+ varlen-attention.comp: block-diagonal self-attention over token sets
+     O[t, h] = sum_u softmax_u(scale * Q[t, h] . K[u, h]) V[u, h],  u in set(t)
+
+ - table (uint32, the bits of an F32 tensor): off[0 .. S], then the token rows
+   sorted by set; set s is rows[off[s] .. off[s + 1]).
+ - Q, K, V: [T, H, D] token-major (packedQKV == false), or one [T, 3, H, D]
+   buffer bound three times (packedQKV == true). typeI fp32 or fp16; O typeO.
+ - A workgroup (64 threads) owns (set s, head h, query block): QB = 64 / LANES
+   of the set's queries, each held by LANES threads that split D (q and the O
+   accumulator in registers, fp32; a lane pair adds its two partial dot
+   products with a subgroup shuffle). It streams the set's keys KT at a time
+   through shared memory (Ks, Vs fp32). Online softmax in base 2: the host folds log2(e) into
+   the scale, so p = exp2(s - m).
+ - Workgroup (x, y, z) takes sets x, x + gridX, ..., head y, and in each set
+   the query blocks z, z + gridZ, ...; an empty set does nothing.
+ - Dispatch (host): (min(S, maxX), H, QB), QB a few query blocks in flight
+   per set (the host picks 4: sets of up to 256 tokens finish in one pass).
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#include "common/spec_constants.h"
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint D = 64;                   // head dim (multiple of 4, <= 128)
+layout(constant_id = 1) const uint KT = 32;                  // keys per shared tile
+layout(constant_id = 2) const bool packedQKV = false;        // Q / K / V interleaved [T, 3, H, D]
+layout(constant_id = 3) const uint LANES = 1;                // threads sharing one query (1 or 2: halves of D)
+layout(constant_id = SPEC_ID_TYPE_O) const uint typeO = 0;   // O dtype
+layout(constant_id = SPEC_ID_TYPE_I) const uint typeI = 0;   // Q / K / V dtype
+
+const uint D4 = D / 4;
+const uint DL = D4 / LANES;    // vec4s of D one thread holds
+const uint QB = 64 / LANES;    // queries per block
+const float NEG_INF = -1.0 / 0.0;
+
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F32 { vec4 bO_f32[]; };      // O [T, H, D]
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F16 { f16vec4 bO_f16[]; };
+layout(set = 0, binding = 1) readonly buffer Q_BUF_F32 { vec4 bQ_f32[]; };       // Q [T, H, D] or QKV [T, 3, H, D]
+layout(set = 0, binding = 1) readonly buffer Q_BUF_F16 { f16vec4 bQ_f16[]; };
+layout(set = 0, binding = 2) readonly buffer K_BUF_F32 { vec4 bK_f32[]; };       // K [T, H, D]
+layout(set = 0, binding = 2) readonly buffer K_BUF_F16 { f16vec4 bK_f16[]; };
+layout(set = 0, binding = 3) readonly buffer V_BUF_F32 { vec4 bV_f32[]; };       // V [T, H, D]
+layout(set = 0, binding = 3) readonly buffer V_BUF_F16 { f16vec4 bV_f16[]; };
+layout(set = 0, binding = 4) readonly buffer TABLE_BUF { uint table[]; };        // [S + 1 + T]
+
+layout(push_constant) uniform PushConstants {
+    uint T;              // tokens
+    uint S;              // sets
+    uint H;              // heads
+    float scaleLog2e;    // softmax scale * log2(e)
+};
+
+shared vec4 Ks[KT * D4];
+shared vec4 Vs[KT * D4];
+
+// vec4 index of (token t, head h, dim quad d) of operand j (0 Q, 1 K, 2 V).
+uint at(uint t, uint j, uint h, uint d)
+{
+    return packedQKV ? ((t * 3u + j) * H + h) * D4 + d : (t * H + h) * D4 + d;
+}
+vec4 readQ(uint i) { return typeI == DTYPE_F32 ? bQ_f32[i] : vec4(bQ_f16[i]); }
+vec4 readK(uint i)
+{
+    if (packedQKV) return readQ(i);
+    return typeI == DTYPE_F32 ? bK_f32[i] : vec4(bK_f16[i]);
+}
+vec4 readV(uint i)
+{
+    if (packedQKV) return readQ(i);
+    return typeI == DTYPE_F32 ? bV_f32[i] : vec4(bV_f16[i]);
+}
+
+void main()
+{
+    const uint tid = gl_LocalInvocationID.x;
+    const uint h = gl_WorkGroupID.y;
+
+    for (uint s = gl_WorkGroupID.x; s < S; s += gl_NumWorkGroups.x)
+    {
+        const uint first = table[s];
+        const uint len = table[s + 1u] - first;
+        const uint rows = S + 1u + first;   // table index of the set's first token
+
+        for (uint qb = gl_WorkGroupID.z * QB; qb < len; qb += gl_NumWorkGroups.z * QB)
+        {
+            const uint qi = tid / LANES;              // query within the block
+            const uint d0 = (tid % LANES) * DL;       // this thread's first vec4 of D
+            const bool live = qb + qi < len;
+            const uint tq = live ? table[rows + qb + qi] : 0u;
+
+            vec4 q[DL];
+            vec4 o[DL];
+            [[unroll]] for (uint d = 0; d < DL; ++d)
+            {
+                q[d] = live ? readQ(at(tq, 0u, h, d0 + d)) * scaleLog2e : vec4(0.0);
+                o[d] = vec4(0.0);
+            }
+            float m = NEG_INF;
+            float l = 0.0;
+
+            for (uint kb = 0; kb < len; kb += KT)
+            {
+                const uint nk = min(KT, len - kb);
+                for (uint e = tid; e < nk * D4; e += 64u)
+                {
+                    const uint j = e / D4, d = e % D4;
+                    const uint tk = table[rows + kb + j];
+                    Ks[e] = readK(at(tk, 1u, h, d));
+                    Vs[e] = readV(at(tk, 2u, h, d));
+                }
+                barrier();
+
+                if (live)
+                {
+                    float sc[KT];
+                    float mTile = NEG_INF;
+                    [[unroll]] for (uint j = 0; j < KT; ++j)
+                    {
+                        if (j < nk)
+                        {
+                            vec4 acc = vec4(0.0);
+                            [[unroll]] for (uint d = 0; d < DL; ++d)
+                                acc = fma(q[d], Ks[j * D4 + d0 + d], acc);
+                            sc[j] = acc.x + acc.y + acc.z + acc.w;
+                            if (LANES == 2u)   // the pair is live together: same query
+                                sc[j] += subgroupShuffleXor(sc[j], 1u);
+                            mTile = max(mTile, sc[j]);
+                        }
+                    }
+                    const float mNew = max(m, mTile);
+                    const float corr = exp2(m - mNew);   // m = -inf at the first tile: 0
+                    l *= corr;
+                    [[unroll]] for (uint d = 0; d < DL; ++d)
+                        o[d] *= corr;
+                    [[unroll]] for (uint j = 0; j < KT; ++j)
+                    {
+                        if (j < nk)
+                        {
+                            const float p = exp2(sc[j] - mNew);
+                            l += p;
+                            [[unroll]] for (uint d = 0; d < DL; ++d)
+                                o[d] = fma(vec4(p), Vs[j * D4 + d0 + d], o[d]);
+                        }
+                    }
+                    m = mNew;
+                }
+                barrier();
+            }
+
+            if (live)
+            {
+                const float inv = 1.0 / l;
+                [[unroll]] for (uint d = 0; d < DL; ++d)
+                {
+                    const uint i = (tq * H + h) * D4 + d0 + d;
+                    if (typeO == DTYPE_F32) bO_f32[i] = o[d] * inv;
+                    else                    bO_f16[i] = f16vec4(o[d] * inv);
+                }
+            }
+        }
+    }
+}

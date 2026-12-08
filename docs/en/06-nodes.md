@@ -1,6 +1,6 @@
 # Built-in nodes
 
-34 built-in nodes. See [Node](03-usage/node.md) for the concept and [Writing custom nodes and kernels](contributing/nodes.md) for instructions on creating new nodes.
+35 built-in nodes. See [Node](03-usage/node.md) for the concept and [Writing custom nodes and kernels](contributing/nodes.md) for instructions on creating new nodes.
 
 ## List
 
@@ -40,6 +40,7 @@
 | [TopKSampling](#topksampling) | row-wise top-k sampling, one kernel run as two passes | `topk-sampling.comp` |
 | [TypeCast](#typecast) | Casts each tensor element to another dtype. | `cast.comp` |
 | [Unflatten](#unflatten) | Split one axis into several, as torch.unflatten | None |
+| [VarlenAttention](#varlenattention) | non-causal self-attention within variable-length token sets (block-diagonal; flash_attn_varlen / xformers BlockDiagonalMask) | `varlen-attention.comp` |
 
 ---
 
@@ -1603,5 +1604,62 @@ Source: [`vai/nodes/unflatten.h`](../../vai/nodes/unflatten.h)
 
 A negative axis counts from the end. Each size is positive, or -1 for whatever
 d(axis) leaves over, at most once. The sizes must multiply to d(axis).
+
+---
+
+## VarlenAttention
+
+non-causal self-attention within variable-length token sets (block-diagonal; flash_attn_varlen / xformers BlockDiagonalMask)
+
+Source: [`vai/nodes/varlen-attention.h`](../../vai/nodes/varlen-attention.h)
+
+**Signature**
+
+- Input: Q, K, V [T, H, D] each, token-major; or with packedQKV, Q alone as [T, 3, H, D] (TRELLIS's qkv feats) sequences [S + 1 + T] uint32 bits in an F32 tensor: S + 1 offsets, then the token rows sorted by set (the ScatterReduce table: pyvai.sparse_segments(set of each token, S))
+- Output: out0 [T, H, D], token-major, in the tokens' own order out0[t, h] = softmax(scale * Q[t, h] . K[u, h]) V[u, h] over the tokens u of t's set
+
+**Slots**
+
+| Slot | Type | Notes |
+|---|---|---|
+| `K` | input |  |
+| `Q` | input |  |
+| `V` | input |  |
+| `sequences` | input |  |
+| `out0` | output |  |
+
+**Config**
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `numHeads` | `uint32_t` | Not specified |  |
+| `headDim` | `uint32_t` | Not specified |  |
+| `scale` | `float` | `0.0f` | 0: 1 / sqrt(headDim) |
+| `packedQKV` | `bool` | `false` | Q is [T, 3, H, D]; no K / V inputs |
+
+**Behavior and constraints**
+
+Each set attends only to itself: TRELLIS's swin windows (SparseWindowed-
+ScaledDotProductSelfAttention: a voxel's window is its shifted coordinates
+floor-divided by the window size; vai::sparse::windows builds the table) or
+any packed varlen batch. The table carries the permutation, so the node
+reads and writes the tokens where they are: no gather into window order and
+back. An empty set is skipped; a token in no set keeps out0 unwritten.
+
+Attention cannot do this: its leading axes are equal-length sequences and
+its key count and causal mask are one for the whole dispatch, so padded
+windows would let the padding into each softmax.
+
+The kernel is scalar flash attention (online softmax, fp32 accumulation,
+fp16 operands widened): a workgroup of 64 threads per (set, head, query
+block) holds 32 of the set's queries, two threads splitting each query's D
+(64 queries, one per thread, when D % 8 != 0 or D < 32), and streams the
+set's keys 8 at a time through shared memory; four query blocks of a set
+run side by side. D <= 128, a multiple of 4.
+scale 0 means 1 / sqrt(D).
+
+**Kernels**
+
+- `vai/shaders/varlen-attention.comp`
 
 ---

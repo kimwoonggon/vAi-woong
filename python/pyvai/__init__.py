@@ -25,6 +25,7 @@ from ._pyvai import (
     sparse_neighbours,
     sparse_dense_neighbours,
     sparse_pixel_shuffle_3d_index,
+    sparse_windows,
 )
 from .weights import Weights, TensorInfo
 from . import nodes
@@ -67,6 +68,7 @@ __all__ = [
     "sparse_neighbours",
     "sparse_dense_neighbours",
     "sparse_pixel_shuffle_3d_index",
+    "sparse_windows",
     "Weights",
     "TensorInfo",
     "nodes",
