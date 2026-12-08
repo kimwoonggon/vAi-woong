@@ -89,6 +89,8 @@ public:
 
     vai::Tensor tensor(const std::string& k, vai::Dtype dt) const { return vai::Tensor(ckpt_[k], dt); }
 
+    vai::SafetensorRef ref(const std::string& k) const { return ckpt_[k]; }
+
     static vai::Tensor make(std::vector<uint32_t> shape, vai::Dtype dt, std::vector<float>&& v)
     {
         return vai::Tensor(std::move(shape), dt).setFloats(std::move(v));

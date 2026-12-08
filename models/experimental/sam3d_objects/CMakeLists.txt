@@ -11,3 +11,6 @@ add_executable(${PROJECT_NAME}
 if(WIN32)
     target_link_libraries(${PROJECT_NAME} psapi)
 endif()
+
+# bench-sam3d-texture-ops — the SLAT flow's and decoder's heavy ops alone, at the shoe case's shapes
+add_executable(bench-sam3d-texture-ops bench/bench-texture-ops.cpp)

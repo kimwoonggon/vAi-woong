@@ -135,7 +135,7 @@ private:
     std::unique_ptr<FlowNet> flow_, flowUncond_;
     std::unique_ptr<DecoderNet> decoder_;
     meta::CondConstants condConst_;
-    vai::Tensor condTokens_;
+    vai::Tensor condTokens_, dinoPrenorm_;
     std::vector<vai::Tensor> kvTensors_;   // K / V per block and stream, kvNames_ order
     std::vector<std::string> kvNames_;
     vai::Tensor nb16_, nb32_, nb64_, up32_, up64_;
@@ -184,8 +184,9 @@ public:
         meta::loadDecoder(*decoder_, cfg, ld);
     }
 
-    // CondNet and KvNet on one object's SS input.
-    void setCondition(const SsInput& in)
+    // CondNet and (withKv) KvNet on one object's SS input. The texture stage's condition
+    // input (dinoPrenorm()) comes along.
+    void setCondition(const SsInput& in, bool withKv = true)
     {
         auto t0 = std::chrono::steady_clock::now();
         const vai::Tensor patches =
@@ -193,7 +194,7 @@ public:
         const uint32_t rows = cfg.pointWindow * cfg.pointWindow + 1;
         const vai::Tensor points =
             vai::Tensor({ 2 * cfg.pointWindows(), rows, cfg.pointIn }, vai::Dtype::Fp32).setFloats(pointWindows(in, cfg));
-        vai::TensorRefDict outs = { { "outCond", &condTokens_ } };
+        vai::TensorRefDict outs = { { "outCond", &condTokens_ }, { "outDinoPrenorm", &dinoPrenorm_ } };
         if (keepStages)
         {
             outs.emplace("outDino", &stages.dino);
@@ -209,8 +210,13 @@ public:
                  std::move(outs));
         cond_->sync();
         timings.cond = msSince(t0);
-        setConditionTokens(condTokens_);
+        if (withKv)
+            setConditionTokens(condTokens_);
     }
+
+    // DINOv2's last block on image / mask, crop / full [4, 1374, 1024] (cls, patches,
+    // registers): the SLAT condition's input (the two stages' DINOv2 and images are equal).
+    const vai::Tensor& dinoPrenorm() const { return dinoPrenorm_; }
 
     // KvNet on given condition tokens [7528, 1024] (e.g. the golden's).
     void setConditionTokens(vai::Tensor tokens)

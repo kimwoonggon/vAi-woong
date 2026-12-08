@@ -28,6 +28,41 @@
                final norm and the projections, cos >= 0.99976), over the a-priori 2e-2;
                its FP16 limit is 4e-2, set on that case (no held-out case yet), with the
                downstream flow and voxel checks as the guard that this is harmless.
+
+  Texture tiers (the texture stage: 09 .. 13 and ref/ref_slat_*), the same scheme:
+               EXACT  the coarse voxels (2x pooling) against the reference's
+               HOST   de-normalizing the golden latent (step 24 to 12), 1e-5
+               NET    SLAT condition, the flow's res / transformer block states,
+                      one evaluation (cond, zero condition), one Euler step
+                      (teacher forced on 11), the decoder's blocks and raw output,
+                      the activated Gaussians (on the golden 12 latent)
+               TRAJ   the free-running 25-step SLAT flow from 10's noise (per
+                      step), and the Gaussians decoded from its result
+               The limits below were set a priori (FP32 1e-4, FP16 2e-2; 2e-3 / 1e-1
+               for a trajectory) and tightened from the first measurement, shoe
+               (with ref/) then dog (held out: no ref/, so its NET checks are the
+               Euler steps 0, 12, 13, 24 and the Gaussians). Worst over both cases:
+                                   FP32 shoe   FP16 shoe / dog      limits FP32 FP16
+               condition          8.1e-6      1.9e-2 / 1.3e-2      1e-4  4e-2  (DINOv2's, above)
+               block states       1.2e-6      9.7e-4 / -           2e-5  5e-3
+               velocity           3.6e-6      2.8e-3 / -           2e-5  1e-2
+               Euler step         3.7e-6      2.8e-3 / 2.7e-3      2e-5  1e-2
+               trajectory         4.1e-6      5.2e-3 / 3.3e-3      5e-5  2e-2
+               decoder states     5.8e-6      5.0e-3 / -           5e-5  2e-2
+               Gaussians          1.9e-5      1.7e-2 / 6.2e-3      1e-4  2e-2
+               Gaussians, flow    -           1.8e-2 / 6.7e-3      2e-4  5e-2
+               FP32's limits are about 5 to 10x the worst; their floor is the official
+               pipeline's own CPU rerun, which differs from its 13_gs by rel L2 1.8e-5
+               (features_dc; thread scheduling), so the Gaussians keep 1e-4. FP16's
+               Gaussians are the narrowest (shoe's features_dc 1.7e-2 under 2e-2): the
+               decoder's last blocks reach |x| ~ 1e3 in FP16 and features_dc is the raw
+               output itself; the end-to-end render (PSNR, demo) is the guard there.
+               xyz has its own limits (FP32 6.9e-7, FP16 shoe 5.8e-4 / 7.0e-4 from the
+               flow, dog 2.2e-4 / 2.4e-4; limits 1e-5 / 3e-3, from the flow 2e-5 / 5e-3):
+               under the shared 2e-2 the gs-perturb mutation (no offset perturbation,
+               rel L2 1.8e-2) passed.
+               FP32's "Gaussians, flow" was not measured (the FP32 run's end to end was
+               cut for time): a priori, twice the Gaussians' limit.
 =============================================================================*/
 
 #ifndef EXPERIMENTAL_SAM3D_OBJECTS_VERIFY_H
@@ -73,6 +108,25 @@ struct Limits
     double iouTraj32 = 0.995, iouTraj16 = 0.95;   // voxels from vAi's own latent
 };
 inline constexpr Limits kLimits{};
+
+// The texture stage (see the header: texture tiers).
+struct TextureLimits
+{
+    Limit cond = { 1e-4, 4e-2 };        // SLAT condition tokens vs 09 (vAi's own DINOv2)
+    Limit hidden = { 2e-5, 5e-3 };      // flow res / transformer block states (teacher forced)
+    Limit velocity = { 2e-5, 1e-2 };    // one evaluation, cond and zero condition
+    Limit update = { 2e-5, 1e-2 };      // dt v_guided against the golden x_{i+1} - x_i
+    Limit traj = { 5e-5, 2e-2 };        // free-running x_i against 11, every step
+    Limit decHidden = { 5e-5, 2e-2 };   // decoder input and block states (golden latent)
+    Limit decRaw = { 5e-5, 2e-2 };      // decoder raw output
+    Limit gs = { 1e-4, 2e-2 };          // activated Gaussians from the golden latent (each field)
+    Limit gsTraj = { 2e-4, 5e-2 };      // activated Gaussians from vAi's own latent
+    // xyz alone: positions are dominated by the voxel centres, so an offset error is small
+    // against them (dropping the offset perturbation: FP16 rel L2 1.8e-2, under gs's 2e-2).
+    Limit gsXyz = { 1e-5, 3e-3 };
+    Limit gsXyzTraj = { 2e-5, 5e-3 };
+};
+inline constexpr TextureLimits kTextureLimits{};
 
 struct Stats
 {

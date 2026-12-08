@@ -86,6 +86,8 @@ struct ModelConfig
 //                                  then its 64 pixels (x, y, z, invalid, cls flags)
 // Output: outCond [7528, 1024]     image crop | image full | mask crop | mask full |
 //                                  pointmap crop | pointmap full, group embeddings added
+//         outDinoPrenorm [4, 1374, 1024] the last block's output (cls, patches, registers),
+//                                  the texture stage's condition input
 // debug : outDino [4, 1370, 1024] (x_norm: cls, patches), outDinoBlock<j> [4, 1374, 1024]
 //         (cls, patches, registers), outPoints [2, 1024, 512]
 //
@@ -184,6 +186,7 @@ struct CondNet : public vai::NeuralNet
         cond - groupEmbed - output("outCond");
 
         keep - output("outDino");
+        blocks.back() - output("outDinoPrenorm");   // the texture stage's (SlatCondNet)
         pointPos - output("outPoints");
         for (uint32_t j : debugBlocks)
             blocks[j] - output("outDinoBlock" + std::to_string(j));
@@ -238,10 +241,14 @@ struct KvViews
     vai::node::Reshape kFlat, vFlat;
 
     KvViews(const ModelConfig& m)
+    : KvViews(m.heads, m.condTokens(), m.dim / m.heads)
+    {
+    }
+    KvViews(uint32_t heads, uint32_t tokens, uint32_t headDim)
     : k({ .axis = 0, .start = 0, .count = 1 })
     , v({ .axis = 0, .start = 1, .count = 1 })
-    , kFlat({ int64_t(m.heads), int64_t(m.condTokens()), int64_t(m.dim / m.heads) }, 0)
-    , vFlat({ int64_t(m.heads), int64_t(m.condTokens()), int64_t(m.dim / m.heads) }, 0)
+    , kFlat({ int64_t(heads), int64_t(tokens), int64_t(headDim) }, 0)
+    , vFlat({ int64_t(heads), int64_t(tokens), int64_t(headDim) }, 0)
     {
     }
 };

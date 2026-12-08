@@ -18,6 +18,18 @@ injected noise) and adds what a port needs between them:
   ref_decoder.safetensors  ss_decoder logits from 06's shape latent (must equal 07) and its
                          first conv / middle block outputs
 
+With --parts texture (a separate run: the sparse convolutions need --harness, the CPU harness
+folder whose cpu_shim serves a pure-PyTorch spconv, the one the goldens were made with), the
+texture stage from 09_slat_cond, 10_slat_noise, 11_slat_steps and 12_slat_final:
+
+  ref_slat_flow.safetensors  the SLAT flow (SLatFlowModelTdfyWrapper) at chosen Euler steps,
+                         teacher forced on 11_slat_steps: the conditional and (inside the CFG
+                         interval) zero-condition velocity, and at the first chosen step the
+                         time embedding, the IO res blocks' and transformer blocks' outputs
+                         and the coarse voxels
+  ref_slat_gs.safetensors    slat_decoder_gs on 12's latent: the input (+ position), block
+                         outputs, the out layer's raw features, and the Gaussians (= 13_gs)
+
 Environment: the official repo's requirements (torch 2.5.1, hydra-core, omegaconf, timm, loguru),
 a local facebookresearch/dinov2 clone (torch.hub source=local, --dinov2), and the HF snapshot of
 facebook/sam-3d-objects (gated; checkpoints/*.yaml, ss_generator.ckpt, ss_decoder.ckpt). spconv,
@@ -83,18 +95,128 @@ class _StubFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
 def parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--official", required=True, type=Path, help="facebookresearch/sam-3d-objects checkout")
-    ap.add_argument("--dinov2", required=True, type=Path, help="facebookresearch/dinov2 clone (hub source)")
+    ap.add_argument("--dinov2", type=Path, help="facebookresearch/dinov2 clone (hub source), for geometry")
     ap.add_argument("--ckpt", type=Path, default=HF_SNAPSHOT, help="HF snapshot checkpoints/")
     ap.add_argument("--case", required=True, type=Path, help="the pipeline's stage dumps of one case")
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--steps", default="0,1,12,18,19,24", help="Euler steps to evaluate")
     ap.add_argument("--hidden-blocks", default="0,1,11,23", help="MoT blocks whose output is kept (step 0)")
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--parts", default="geometry", choices=["geometry", "texture"])
+    ap.add_argument("--harness", type=Path, help="CPU harness folder (cpu_shim.py, spconv_torch.py), for texture")
+    ap.add_argument("--slat-steps", default="0,12,13,24", help="SLAT Euler steps to evaluate")
     return ap.parse_args()
+
+
+def texture(a):
+    """The texture stage's finer goldens (see the module docstring)."""
+    sys.path.insert(0, str(a.harness))
+    import cpu_shim   # noqa: E402  (the goldens' own CPU shim: spconv in PyTorch, CUDA -> CPU)
+
+    cpu_shim.install(a.threads)
+    sys.path.insert(0, str(a.official))
+
+    import torch
+    from hydra.utils import instantiate
+    from omegaconf import OmegaConf
+    from safetensors.torch import load_file, save_file
+
+    torch.set_grad_enabled(False)
+    a.out.mkdir(parents=True, exist_ok=True)
+
+    def fp32(node):
+        if isinstance(node, dict):
+            return {k: fp32(v) for k, v in node.items() if k != "use_fp16"} | ({"use_fp16": False} if "use_fp16" in node else {})
+        if isinstance(node, list):
+            return [fp32(v) for v in node]
+        return node
+
+    t0 = time.time()
+    gcfg = OmegaConf.to_container(OmegaConf.load(a.ckpt / "slat_generator.yaml"), resolve=True)
+    flow = instantiate(fp32(gcfg["module"]["generator"]["backbone"]["reverse_fn"]["backbone"])).eval().float()
+    sd = torch.load(a.ckpt / "slat_generator.ckpt", map_location="cpu", weights_only=True, mmap=True)["state_dict"]
+    pre = "_base_models.generator.reverse_fn.backbone."
+    flow.load_state_dict({k[len(pre):]: v.float() for k, v in sd.items() if k.startswith(pre)}, strict=True)
+    dcfg = OmegaConf.to_container(OmegaConf.load(a.ckpt / "slat_decoder_gs.yaml"), resolve=True)
+    dec = instantiate(fp32(dcfg)).eval()
+    dec.load_state_dict({k: v.float() for k, v in torch.load(a.ckpt / "slat_decoder_gs.ckpt", map_location="cpu", weights_only=True).items()}, strict=True)
+    dec.float()
+    print(f"[load] {time.time() - t0:.1f}s", flush=True)
+
+    case = a.case
+    cond = load_file(case / "09_slat_cond.safetensors")["tokens"]
+    noise = load_file(case / "10_slat_noise.safetensors")["noise"]
+    steps = load_file(case / "11_slat_steps.safetensors")
+    final = load_file(case / "12_slat_final.safetensors")
+    coords = final["coords"]
+    n_steps = len([k for k in steps if k.endswith(".t")])
+    t_seq = torch.linspace(0, 1, n_steps + 1, dtype=torch.float64)   # rescale_t 1
+    strength = 1.0
+
+    # ------------------------------------------------------------------ SLAT flow
+    out = {"t_seq": t_seq}
+    first = True
+    for i in [int(s) for s in a.slat_steps.split(",") if s]:
+        x = noise.clone() if i == 0 else steps[f"step{i - 1:02d}.x"].clone()
+        t = torch.tensor([float(t_seq[i]) * 1000.0], dtype=torch.float32)
+        kept, hooks = {}, []
+        if first:
+            named = [("in0", flow.input_blocks[0]), ("in1", flow.input_blocks[1]), ("out0", flow.out_blocks[0]),
+                     ("out1", flow.out_blocks[1])] + [(f"block{b}", flow.blocks[b]) for b in (0, 1, 11, 23)]
+            for name, m in named:
+                hooks.append(m.register_forward_hook(lambda m, inp, o, name=name: kept.__setitem__(name, o)))
+            out["temb"] = flow.t_embedder(t)[0].contiguous()
+        t1 = time.time()
+        vc = flow(x, t, cond, coords.numpy())
+        for h in hooks:
+            h.remove()
+        if first:
+            for name, o in kept.items():
+                out[f"step{i:02d}.{name}"] = o.feats.contiguous()
+            out["coarse_coords"] = kept["in1"].coords.contiguous()
+            first = False
+        line = f"[slat step {i:02d}] t {float(t):7.2f} cond {time.time() - t1:.1f}s"
+        out[f"step{i:02d}.vcond"] = vc[0].contiguous()
+        v = vc
+        if 0 <= float(t) <= 500:
+            t1 = time.time()
+            vu = flow(x, t, cond, coords.numpy(), cfg=True)
+            out[f"step{i:02d}.vuncond"] = vu[0].contiguous()
+            v = (1 + strength) * vc - strength * vu
+            line += f" uncond {time.time() - t1:.1f}s"
+        dt = float(t_seq[i + 1] - t_seq[i])
+        err = float((x + dt * v - steps[f"step{i:02d}.x"]).abs().max())
+        print(line + f"  Euler update vs 11 step {i:02d} max|d| {err:.3e}", flush=True)
+        save_file(out, str(a.out / "ref_slat_flow.safetensors"))
+
+    # ------------------------------------------------------------------ slat_decoder_gs
+    import sam3d_objects.model.backbone.tdfy_dit.modules.sparse as sp
+
+    lat = sp.SparseTensor(feats=final["feats_denorm"].float(), coords=coords.int())
+    kept, hooks = {}, []
+    hooks.append(dec.blocks[0].register_forward_pre_hook(lambda m, inp: kept.__setitem__("input", inp[0])))
+    for b in (0, 1, 11):
+        hooks.append(dec.blocks[b].register_forward_hook(lambda m, inp, o, b=b: kept.__setitem__(f"block{b}", o)))
+    hooks.append(dec.out_layer.register_forward_hook(lambda m, inp, o: kept.__setitem__("raw", o)))
+    t1 = time.time()
+    g = dec(lat)[0]
+    for h in hooks:
+        h.remove()
+    out = {k: v.feats.contiguous() for k, v in kept.items()}
+    out.update({"xyz": g.get_xyz, "features_dc": g._features_dc, "scaling": g.get_scaling,
+                "rotation": g.get_rotation, "opacity": g.get_opacity})
+    out = {k: v.contiguous() for k, v in out.items()}
+    gold = load_file(case / "13_gs.safetensors")
+    err = max(float((out[k] - gold[k]).abs().max()) for k in ("xyz", "features_dc", "scaling", "rotation", "opacity"))
+    print(f"[gs decoder] {time.time() - t1:.1f}s  vs 13_gs max|d| {err:.3e}", flush=True)
+    save_file(out, str(a.out / "ref_slat_gs.safetensors"))
+    print("[done]", flush=True)
 
 
 def main():
     a = parse_args()
+    if a.parts == "texture":
+        return texture(a)
     os.environ.setdefault("LIDRA_SKIP_INIT", "true")
     os.environ.setdefault("ATTN_BACKEND", "sdpa")
     os.environ.setdefault("SPARSE_ATTN_BACKEND", "sdpa")
