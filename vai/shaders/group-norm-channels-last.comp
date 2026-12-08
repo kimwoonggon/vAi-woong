@@ -1,0 +1,180 @@
+/*=============================================================================
+ group-norm-channels-last.comp: group normalization of a channel-last [S, N, C]
+     O[s, n, c] = act(scale[c] * (I[s, n, c] - mean[s, g]) * rstd[s, g] + shift[c])
+     g = c / (C / G); mean, var over the C / G channels of all N rows of sample s
+
+ Three stages, picked by the `stage` constant; all statistics are fp32.
+ - stage 0 (stats): workgroup (chunk k, sample * G + g) Welford-accumulates
+   its rows [k * chunkRows, ..) x the group's channels, one strided run per
+   thread, merges the 64 threads (Chan: n = na + nb, d = mb - ma,
+   mean = ma + d * nb / n, M2 = M2a + M2b + d^2 * na * nb / n) and writes
+   P[sample, g, k] = (n, mean, M2).
+   Dispatch: (chunks, S * G).
+ - stage 1 (finalize): workgroup (sample * G + g) merges the chunks' partials
+   the same way; T[sample, g] = (mean, rsqrt(M2 / n + eps)) (biased variance).
+   Dispatch: (S * G).
+ - stage 2 (apply): x across a row in vecElems units (vec4 needs C / G % 4 == 0
+   so a quad stays in one group), workgroup row y takes rows y, y + gridY, ...
+   Dispatch: (ceil(C / vecElems / 64), min(S * N, maxY)).
+ - O (typeO), I (typeI), scale / shift (typeW) are fp32 or fp16 through
+   same-binding aliases.
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common/activation.h"
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint stage = 0;                // 0 stats, 1 finalize, 2 apply
+layout(constant_id = 1) const uint vecElems = 1;             // apply: 4 or 1
+layout(constant_id = 2) const uint hasShift = 0;             // 1: shift[C]
+layout(constant_id = SPEC_ID_TYPE_O) const uint typeO = 0;   // O dtype
+layout(constant_id = SPEC_ID_TYPE_I) const uint typeI = 0;   // I dtype
+layout(constant_id = SPEC_ID_TYPE_W) const uint typeW = 0;   // scale / shift dtype
+
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F32 { float bO_f32[]; };          // O [S, N, C]
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F16 { float16_t bO_f16[]; };
+layout(set = 0, binding = 0) writeonly buffer O_BUF_4F32 { vec4 bO_4f32[]; };
+layout(set = 0, binding = 0) writeonly buffer O_BUF_4F16 { f16vec4 bO_4f16[]; };
+//////////////////////////////////////////////////////////////////////////////
+layout(set = 0, binding = 1) readonly buffer I_BUF_F32 { float bI_f32[]; };           // I [S, N, C]
+layout(set = 0, binding = 1) readonly buffer I_BUF_F16 { float16_t bI_f16[]; };
+layout(set = 0, binding = 1) readonly buffer I_BUF_4F32 { vec4 bI_4f32[]; };
+layout(set = 0, binding = 1) readonly buffer I_BUF_4F16 { f16vec4 bI_4f16[]; };
+//////////////////////////////////////////////////////////////////////////////
+layout(set = 0, binding = 2) readonly buffer SCALE_BUF_F32 { float bScale_f32[]; };   // [C]
+layout(set = 0, binding = 2) readonly buffer SCALE_BUF_F16 { float16_t bScale_f16[]; };
+//////////////////////////////////////////////////////////////////////////////
+layout(set = 0, binding = 3) readonly buffer SHIFT_BUF_F32 { float bShift_f32[]; };   // [C]
+layout(set = 0, binding = 3) readonly buffer SHIFT_BUF_F16 { float16_t bShift_f16[]; };
+//////////////////////////////////////////////////////////////////////////////
+layout(set = 0, binding = 4) buffer P_BUF { float bP[]; };                             // [S, G, chunks, 3]
+layout(set = 0, binding = 5) buffer T_BUF { float bT[]; };                             // [S, G, 2]
+
+layout(push_constant) uniform PushConstants {
+    uint S;           // samples
+    uint N;           // rows per sample
+    uint C;           // channels
+    uint G;           // groups
+    uint chunkRows;   // rows per stats workgroup
+    uint chunks;      // stats workgroups per (sample, group)
+    float eps;
+};
+
+shared vec3 sAcc[64];   // (n, mean, M2) per thread
+
+vec3 merge(vec3 a, vec3 b)
+{
+    const float n = a.x + b.x;
+    if (n == 0.0) return vec3(0.0);
+    const float d = b.y - a.y;
+    return vec3(n, a.y + d * (b.x / n), a.z + b.z + d * d * (a.x * b.x / n));
+}
+
+// Tree-merge the 64 threads' (n, mean, M2); every thread returns the total.
+vec3 reduceWorkgroup(vec3 mine)
+{
+    const uint tid = gl_LocalInvocationID.x;
+    sAcc[tid] = mine;
+    barrier();
+    for (uint span = 32u; span > 0u; span >>= 1u)
+    {
+        if (tid < span)
+            sAcc[tid] = merge(sAcc[tid], sAcc[tid + span]);
+        barrier();
+    }
+    return sAcc[0];
+}
+
+float readI(uint i) { return typeI == DTYPE_F32 ? bI_f32[i] : float(bI_f16[i]); }
+float readScale(uint c) { return typeW == DTYPE_F32 ? bScale_f32[c] : float(bScale_f16[c]); }
+float readShift(uint c) { return hasShift == 0u ? 0.0 : (typeW == DTYPE_F32 ? bShift_f32[c] : float(bShift_f16[c])); }
+
+void stats()
+{
+    const uint tid = gl_LocalInvocationID.x;
+    const uint k = gl_WorkGroupID.x;
+    const uint sg = gl_WorkGroupID.y;   // sample * G + g
+    const uint s = sg / G, g = sg % G;
+    const uint cpg = C / G;
+    const uint r0 = k * chunkRows;
+    const uint nr = min(N, r0 + chunkRows) - r0;
+
+    vec3 acc = vec3(0.0);   // Welford: n, mean, M2
+    for (uint e = tid; e < nr * cpg; e += 64u)
+    {
+        const uint r = r0 + e / cpg;
+        const float x = readI((s * N + r) * C + g * cpg + e % cpg);
+        acc.x += 1.0;
+        const float d = x - acc.y;
+        acc.y += d / acc.x;
+        acc.z += d * (x - acc.y);
+    }
+    const vec3 total = reduceWorkgroup(acc);
+    if (tid == 0u)
+    {
+        const uint p = (sg * chunks + k) * 3u;
+        bP[p] = total.x;
+        bP[p + 1u] = total.y;
+        bP[p + 2u] = total.z;
+    }
+}
+
+void finalize()
+{
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg = gl_WorkGroupID.x;
+    vec3 acc = vec3(0.0);
+    for (uint k = tid; k < chunks; k += 64u)
+    {
+        const uint p = (sg * chunks + k) * 3u;
+        acc = merge(acc, vec3(bP[p], bP[p + 1u], bP[p + 2u]));
+    }
+    const vec3 total = reduceWorkgroup(acc);
+    if (tid == 0u)
+    {
+        bT[sg * 2u] = total.y;
+        bT[sg * 2u + 1u] = inversesqrt(total.z / total.x + eps);
+    }
+}
+
+void apply()
+{
+    const uint units = C / vecElems;
+    const uint u = gl_GlobalInvocationID.x;
+    if (u >= units) return;
+    const uint c = u * vecElems;
+    const uint g = c / (C / G);
+    for (uint row = gl_WorkGroupID.y; row < S * N; row += gl_NumWorkGroups.y)
+    {
+        const uint sg = (row / N) * G + g;
+        const float mean = bT[sg * 2u];
+        const float rstd = bT[sg * 2u + 1u];
+        if (vecElems == 4u)
+        {
+            const uint i4 = row * units + u;
+            const vec4 x = typeI == DTYPE_F32 ? bI_4f32[i4] : vec4(bI_4f16[i4]);
+            const vec4 sc = vec4(readScale(c), readScale(c + 1u), readScale(c + 2u), readScale(c + 3u));
+            const vec4 sh = vec4(readShift(c), readShift(c + 1u), readShift(c + 2u), readShift(c + 3u));
+            const vec4 y = applyActivation((x - mean) * rstd * sc + sh);
+            if (typeO == DTYPE_F32) bO_4f32[i4] = y;
+            else                    bO_4f16[i4] = f16vec4(y);
+        }
+        else
+        {
+            const uint i = row * C + c;
+            const float y = applyActivation((readI(i) - mean) * rstd * readScale(c) + readShift(c));
+            if (typeO == DTYPE_F32) bO_f32[i] = y;
+            else                    bO_f16[i] = float16_t(y);
+        }
+    }
+}
+
+void main()
+{
+    if (stage == 0u)      stats();
+    else if (stage == 1u) finalize();
+    else                  apply();
+}

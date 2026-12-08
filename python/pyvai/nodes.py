@@ -40,6 +40,7 @@ from ._pyvai import (
     LayerNormNode,
     RmsNormNode,
     GroupNormNode,
+    GroupNormChannelsLastNode,
     # transformer
     TokenEmbeddingNode,
     CyclicTableReaderNode,
@@ -80,6 +81,7 @@ __all__ = [
     "LayerNormNode",
     "RmsNormNode",
     "GroupNormNode",
+    "GroupNormChannelsLastNode",
     "TokenEmbeddingNode",
     "CyclicTableReaderNode",
     "RopeNode",

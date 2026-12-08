@@ -1,6 +1,6 @@
 # Built-in nodes
 
-33 built-in nodes. See [Node](03-usage/node.md) for the concept and [Writing custom nodes and kernels](contributing/nodes.md) for instructions on creating new nodes.
+34 built-in nodes. See [Node](03-usage/node.md) for the concept and [Writing custom nodes and kernels](contributing/nodes.md) for instructions on creating new nodes.
 
 ## List
 
@@ -19,6 +19,7 @@
 | [Gate](#gate) | conditional branch (no computation) | None |
 | [GatedMul](#gatedmul) | element-wise multiply with one operand activated (GLU gating) | `gated-mul.comp` |
 | [GroupNorm](#groupnorm) | group normalization over a CHW feature map | `group-norm.comp` |
+| [GroupNormChannelsLast](#groupnormchannelslast) | group normalization over the rows of a channel-last [..., N, C] tensor | `group-norm-channels-last.comp` |
 | [Identity](#identity) | Pass-through node (no computation) | None |
 | [IndexCopy](#indexcopy) | write source slices at listed indices, as torch.index_copy | `index-copy.comp` |
 | [LayerNorm](#layernorm) | layer normalization over the feature axis, single kernel | `layer-norm.comp` |
@@ -674,6 +675,61 @@ one, and every block inside it reuses that.
 **Kernels**
 
 - `vai/shaders/group-norm.comp`
+
+---
+
+## GroupNormChannelsLast
+
+group normalization over the rows of a channel-last [..., N, C] tensor
+
+Source: [`vai/nodes/group-norm-channels-last.h`](../../vai/nodes/group-norm-channels-last.h)
+
+**Signature**
+
+- Input: in0 [..., N, C] fp32 or fp16
+- Params: scale [C], shift [C] (optional: applies when the loader set it)
+- Output: activation(scale[c] * (in0 - mu[g(c)]) * rsqrt(var[g(c)] + eps) + shift[c])
+
+**Slots**
+
+| Slot | Type | Notes |
+|---|---|---|
+| `in0` | input |  |
+| `out0` | output |  |
+| `scale` | persistent |  |
+| `shift` | persistent |  |
+| `partials` | temporary |  |
+| `stats` | temporary |  |
+
+**Config**
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `groups` | `uint32_t` | Not specified |  |
+| `eps` | `float` | `1e-5f` |  |
+| `actType` | `vai::ActType` | `vai::ActType::None` |  |
+
+**Behavior and constraints**
+
+The channels split into `groups` consecutive groups; a group's statistics
+are over its C / groups channels of all N rows (biased variance, as
+torch.nn.GroupNorm), separately for each sample (the axes before N). This is
+TRELLIS SparseGroupNorm32 over a sparse tensor's [N, C] features: torch's
+GroupNorm on feats.T[None], computed in fp32. GroupNorm itself takes the
+channel axis third from the end ([..., C, H, W]) and one workgroup per
+group, which a 26k-voxel group would serialize.
+
+Three passes, all accumulating in fp32 whatever the I/O dtypes:
+1. stats: a workgroup per (row chunk, group) Welford-accumulates up to
+~4096 elements and merges its threads (Chan) into a partial (n, mean, M2);
+2. finalize: a workgroup per (sample, group) merges the chunks' partials
+into mean and rsqrt(var + eps);
+3. apply: element-wise normalize, affine and activation (SiLU in TRELLIS's
+mesh decoder), vec4 when C / groups is a multiple of 4.
+
+**Kernels**
+
+- `vai/shaders/group-norm-channels-last.comp`
 
 ---
 

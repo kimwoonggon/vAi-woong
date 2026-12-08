@@ -1,6 +1,6 @@
 # 제공 노드들
 
-빌트인 노드 33종. 개념은 [노드(Node)](03-usage/node.md)를, 새 노드를 만드는 법은 [커스텀 노드와 커널](contributing/nodes.md)을 참조하세요.
+빌트인 노드 34종. 개념은 [노드(Node)](03-usage/node.md)를, 새 노드를 만드는 법은 [커스텀 노드와 커널](contributing/nodes.md)을 참조하세요.
 
 ## 목록
 
@@ -19,6 +19,7 @@
 | [Gate](#gate) | conditional branch (no computation) | — |
 | [GatedMul](#gatedmul) | element-wise multiply with one operand activated (GLU gating) | `gated-mul.comp` |
 | [GroupNorm](#groupnorm) | group normalization over a CHW feature map | `group-norm.comp` |
+| [GroupNormChannelsLast](#groupnormchannelslast) | group normalization over the rows of a channel-last [..., N, C] tensor | `group-norm-channels-last.comp` |
 | [Identity](#identity) | Pass-through node (no computation) | — |
 | [IndexCopy](#indexcopy) | write source slices at listed indices, as torch.index_copy | `index-copy.comp` |
 | [LayerNorm](#layernorm) | layer normalization over the feature axis, single kernel | `layer-norm.comp` |
@@ -674,6 +675,61 @@ one, and every block inside it reuses that.
 **커널**
 
 - `vai/shaders/group-norm.comp`
+
+---
+
+## GroupNormChannelsLast
+
+group normalization over the rows of a channel-last [..., N, C] tensor
+
+소스: [`vai/nodes/group-norm-channels-last.h`](../../vai/nodes/group-norm-channels-last.h)
+
+**시그니처**
+
+- 입력: in0 [..., N, C] fp32 or fp16
+- 파라미터: scale [C], shift [C] (optional: applies when the loader set it)
+- 출력: activation(scale[c] * (in0 - mu[g(c)]) * rsqrt(var[g(c)] + eps) + shift[c])
+
+**슬롯**
+
+| 슬롯 | 종류 | 비고 |
+|---|---|---|
+| `in0` | input |  |
+| `out0` | output |  |
+| `scale` | persistent |  |
+| `shift` | persistent |  |
+| `partials` | temporary |  |
+| `stats` | temporary |  |
+
+**Config**
+
+| 필드 | 타입 | 기본값 | 설명 |
+|---|---|---|---|
+| `groups` | `uint32_t` | — |  |
+| `eps` | `float` | `1e-5f` |  |
+| `actType` | `vai::ActType` | `vai::ActType::None` |  |
+
+**동작 및 제약**
+
+The channels split into `groups` consecutive groups; a group's statistics
+are over its C / groups channels of all N rows (biased variance, as
+torch.nn.GroupNorm), separately for each sample (the axes before N). This is
+TRELLIS SparseGroupNorm32 over a sparse tensor's [N, C] features: torch's
+GroupNorm on feats.T[None], computed in fp32. GroupNorm itself takes the
+channel axis third from the end ([..., C, H, W]) and one workgroup per
+group, which a 26k-voxel group would serialize.
+
+Three passes, all accumulating in fp32 whatever the I/O dtypes:
+1. stats: a workgroup per (row chunk, group) Welford-accumulates up to
+~4096 elements and merges its threads (Chan) into a partial (n, mean, M2);
+2. finalize: a workgroup per (sample, group) merges the chunks' partials
+into mean and rsqrt(var + eps);
+3. apply: element-wise normalize, affine and activation (SiLU in TRELLIS's
+mesh decoder), vec4 when C / groups is a multiple of 4.
+
+**커널**
+
+- `vai/shaders/group-norm-channels-last.comp`
 
 ---
 
