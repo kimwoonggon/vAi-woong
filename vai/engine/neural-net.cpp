@@ -25,12 +25,16 @@ void initVAIEngine(eva::Device device)
 
     gVaiDevice = device ? device : eva::Runtime::get().device({.enableComputeQueues = true});
 
+    // One pool for the process, and its sets are never freed (a net's destruction does not
+    // return them): it has to hold every net a process builds. SAM 3D Objects' geometry and
+    // texture stages in one process ran past 5000 sets / 10000 storage buffers (vkAllocate-
+    // DescriptorSets failed in the texture flow); the counts below cost a few MiB.
     gVaiDestSetPool = gVaiDevice.createDescriptorPool({
         .maxTypes = {
-            eva::DESCRIPTOR_TYPE::STORAGE_BUFFER <= 10000,
-            eva::DESCRIPTOR_TYPE::UNIFORM_BUFFER <= 1000
+            eva::DESCRIPTOR_TYPE::STORAGE_BUFFER <= 80000,
+            eva::DESCRIPTOR_TYPE::UNIFORM_BUFFER <= 4000
         },
-        .maxSets = 5000
+        .maxSets = 20000
     });
 }
 
