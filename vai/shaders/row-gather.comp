@@ -1,0 +1,101 @@
+/*=============================================================================
+ row-gather.comp:
+     O[n, i] = I[index[n], i]     (index[n] <  srcRows)
+     O[n, i] = 0                  (index[n] >= srcRows: a padding slot)
+
+ - O (typeO) and I (typeI) are fp32 or fp16 through same-binding vec4 / vec2 /
+   scalar aliases; vecElems, the widest that divides a row, picks one. The
+   value converts when typeO != typeI.
+ - index is uint32, the raw bits of an F32 tensor.
+ - Dispatch (host): dispatch2(rowUnits, count), x across a row (vecElems units),
+   y one output row.
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common/spec_constants.h"
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint vecElems = 4;            // elements per thread
+layout(constant_id = SPEC_ID_TYPE_O) const uint typeO = 0;  // O dtype
+layout(constant_id = SPEC_ID_TYPE_I) const uint typeI = 0;  // I dtype
+
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F32_V4 { vec4  bO_f32_v4[]; };   // O [count, row]
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F32_V2 { vec2  bO_f32_v2[]; };
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F32_V1 { float bO_f32_v1[]; };
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F16_V4 { f16vec4   bO_f16_v4[]; };
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F16_V2 { f16vec2   bO_f16_v2[]; };
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F16_V1 { float16_t bO_f16_v1[]; };
+//////////////////////////////////////////////////////////////////////////////
+layout(set = 0, binding = 1) readonly buffer I_BUF_F32_V4 { vec4  bI_f32_v4[]; };    // I [srcRows, row]
+layout(set = 0, binding = 1) readonly buffer I_BUF_F32_V2 { vec2  bI_f32_v2[]; };
+layout(set = 0, binding = 1) readonly buffer I_BUF_F32_V1 { float bI_f32_v1[]; };
+layout(set = 0, binding = 1) readonly buffer I_BUF_F16_V4 { f16vec4   bI_f16_v4[]; };
+layout(set = 0, binding = 1) readonly buffer I_BUF_F16_V2 { f16vec2   bI_f16_v2[]; };
+layout(set = 0, binding = 1) readonly buffer I_BUF_F16_V1 { float16_t bI_f16_v1[]; };
+//////////////////////////////////////////////////////////////////////////////
+layout(set = 0, binding = 2) readonly buffer INDEX_BUF { uint index[]; };       // [count]
+
+layout(push_constant) uniform PushConstants {
+    uint rowUnits;   // a row in vecElems units
+    uint count;      // output rows
+    uint srcRows;    // input rows
+};
+
+vec4 readI(uint s)
+{
+    if (typeI == DTYPE_F32)
+    {
+        if (vecElems == 4) return bI_f32_v4[s];
+        if (vecElems == 2) return vec4(bI_f32_v2[s], 0.0, 0.0);
+        return vec4(bI_f32_v1[s], 0.0, 0.0, 0.0);
+    }
+    if (vecElems == 4) return vec4(bI_f16_v4[s]);
+    if (vecElems == 2) return vec4(vec2(bI_f16_v2[s]), 0.0, 0.0);
+    return vec4(float(bI_f16_v1[s]), 0.0, 0.0, 0.0);
+}
+
+void main()
+{
+    uint w = gl_GlobalInvocationID.x;   // unit within the row
+    uint n = gl_GlobalInvocationID.y;   // output row
+    if (w >= rowUnits || n >= count) return;
+
+    uint src = index[n];
+    uint d = n * rowUnits + w;
+
+    // Same-dtype copies move the stored bits; a conversion goes through fp32.
+    if (typeO == typeI && src < srcRows)
+    {
+        uint s = src * rowUnits + w;
+        if (typeO == DTYPE_F32)
+        {
+            if (vecElems == 4)      bO_f32_v4[d] = bI_f32_v4[s];
+            else if (vecElems == 2) bO_f32_v2[d] = bI_f32_v2[s];
+            else                    bO_f32_v1[d] = bI_f32_v1[s];
+        }
+        else
+        {
+            if (vecElems == 4)      bO_f16_v4[d] = bI_f16_v4[s];
+            else if (vecElems == 2) bO_f16_v2[d] = bI_f16_v2[s];
+            else                    bO_f16_v1[d] = bI_f16_v1[s];
+        }
+        return;
+    }
+
+    vec4 v = src < srcRows ? readI(src * rowUnits + w) : vec4(0.0);
+    if (typeO == DTYPE_F32)
+    {
+        if (vecElems == 4)      bO_f32_v4[d] = v;
+        else if (vecElems == 2) bO_f32_v2[d] = v.xy;
+        else                    bO_f32_v1[d] = v.x;
+    }
+    else
+    {
+        if (vecElems == 4)      bO_f16_v4[d] = f16vec4(v);
+        else if (vecElems == 2) bO_f16_v2[d] = f16vec2(v.xy);
+        else                    bO_f16_v1[d] = float16_t(v.x);
+    }
+}

@@ -1,6 +1,6 @@
 # 제공 노드들
 
-빌트인 노드 30종. 개념은 [노드(Node)](03-usage/node.md)를, 새 노드를 만드는 법은 [커스텀 노드와 커널](contributing/nodes.md)을 참조하세요.
+빌트인 노드 31종. 개념은 [노드(Node)](03-usage/node.md)를, 새 노드를 만드는 법은 [커스텀 노드와 커널](contributing/nodes.md)을 참조하세요.
 
 ## 목록
 
@@ -30,6 +30,7 @@
 | [Reshape](#reshape) | Reshape tensor to specified dimensions | — |
 | [RmsNorm](#rmsnorm) | RMS normalization over the feature axis, single kernel | `rms-norm.comp` |
 | [Rope](#rope) | rotary position embedding (half-split rotation) | `rope.comp` |
+| [RowGather](#rowgather) | take rows by index, as torch's in0[index] on the first axis | `row-gather.comp` |
 | [RowSliceScatter](#rowslicescatter) | write slices into rows, as torch.slice_scatter on dim 0 | — |
 | [Slice](#slice) | Take a run of consecutive indices along one axis | `slice.comp` |
 | [TokenEmbedding](#tokenembedding) | token embedding, optionally fused with positional embedding | `token-embedding.comp` |
@@ -1157,6 +1158,42 @@ rope.comp picks the pair's axis from the sections
 **커널**
 
 - `vai/shaders/rope.comp`
+
+---
+
+## RowGather
+
+take rows by index, as torch's in0[index] on the first axis
+
+소스: [`vai/nodes/row-gather.h`](../../vai/nodes/row-gather.h)
+
+**시그니처**
+
+- 입력: in0 [R, d1, .., d(r-1)] fp32 or fp16 index [i0, .., i(q-1)] uint32 indices as raw bits in an F32 tensor (Tensor.from_u32)
+- 출력: out0 [i0, .., i(q-1), d1, .., d(r-1)] out0[n, ...] = in0[index[n], ...], or 0 where index[n] >= R
+
+**슬롯**
+
+| 슬롯 | 종류 | 비고 |
+|---|---|---|
+| `in0` | input |  |
+| `index` | input |  |
+| `out0` | output |  |
+
+**동작 및 제약**
+
+A row is everything behind the first axis. An index past R writes a zero row,
+so 0xFFFFFFFF pads (e.g. a window's empty slots). The output dtype is the
+net's default (or setODtype()); in0 converts to it on the way.
+
+Sparse-tensor uses (TRELLIS): SparseUpsample (feats[idx], idx the downsample's
+parent of each fine voxel), SparseSubdivide (each voxel repeated 8 times), a
+window or serialization permutation and its inverse, and the 3D pixel
+shuffle of a channel-last voxel grid (see SparseConv3d).
+
+**커널**
+
+- `vai/shaders/row-gather.comp`
 
 ---
 

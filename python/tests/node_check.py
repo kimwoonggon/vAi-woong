@@ -9,6 +9,11 @@ the CPU, to the reference. Then it checks, in order:
 3. out0 has no NaN or Inf;
 4. with alt_inputs, a rerun on those shapes, which re-prepares the node, matches too.
 
+An index input (u32()) rides as uint32 bits in an F32 tensor, as Tensor.from_u32
+gives it, and reaches the reference as an int64 tensor. With io="f16" the net
+runs fp16: float inputs and parameters are fed as F16 tensors, the reference
+sees the fp16-rounded values in float64, and out0 is compared within `tol`.
+
 torch is a test dependency only (the [test] extra); pyvai never imports it.
 """
 
@@ -38,6 +43,18 @@ ACTIVATIONS = {
 }
 
 
+# fp16 storage of the output (and of fp16-staged operands): half an fp16 ulp
+# relative, plus an absolute floor for values near zero.
+FP16_IO = (2e-3, 2e-3)
+
+
+class u32:
+    """An index input: uint32 values, fed as raw bits in an F32 tensor."""
+
+    def __init__(self, values):
+        self.values = np.ascontiguousarray(values, dtype=np.uint32)
+
+
 def normal(shape, scale=1.0):
     """An input or parameter drawn as scale * standard normal."""
     return lambda rng: scale * rng.standard_normal(shape)
@@ -59,6 +76,7 @@ def check_node(
     alt_inputs=None,
     alt_tol=None,
     seed=0,
+    io="f32",
 ):
     """Run the four checks on one node.
 
@@ -71,11 +89,12 @@ def check_node(
     out         how out0 reads back: "f32", or "f16" / "u32", which compare exactly.
     alt_inputs  {slot: shape or generator} for a rerun on the same net and params.
     alt_tol     the rerun's tol when it takes another kernel; None keeps tol.
+    io          "f32", or "f16": the net's dtype, its float inputs' and its params'.
     """
     rng = np.random.default_rng(seed)
-    params = {slot: _draw(gen, rng) for slot, gen in (params or {}).items()}
-    net = _net(make, list(inputs), params)
-    fed = {slot: _draw(gen, rng) for slot, gen in inputs.items()}
+    params = {slot: _draw(gen, rng, io) for slot, gen in (params or {}).items()}
+    net = _net(make, list(inputs), params, io)
+    fed = {slot: _draw(gen, rng, io) for slot, gen in inputs.items()}
 
     got = _forward(net, fed, out)
     _compare(got, _expected(ref, fed, params), tol, out, "out0 vs the reference")
@@ -86,7 +105,7 @@ def check_node(
         assert np.isfinite(got.astype(np.float64)).all(), "out0 has NaN or Inf"
 
     if alt_inputs:
-        fed = {slot: _draw(gen, rng) for slot, gen in alt_inputs.items()}
+        fed = {slot: _draw(gen, rng, io) for slot, gen in alt_inputs.items()}
         _compare(
             _forward(net, fed, out),
             _expected(ref, fed, params),
@@ -96,19 +115,27 @@ def check_node(
         )
 
 
-def _draw(gen, rng):
+def _draw(gen, rng, io="f32"):
+    if isinstance(gen, u32):
+        return gen.values
     array = gen(rng) if callable(gen) else rng.standard_normal(gen)
-    return np.ascontiguousarray(array, dtype=np.float32)
+    return np.ascontiguousarray(array, dtype=np.float16 if io == "f16" else np.float32)
 
 
 def _tensor(array):
+    if array.dtype == np.uint32:
+        return pyvai.Tensor.from_u32(array)
+    if array.dtype == np.float16:
+        return pyvai.Tensor.from_numpy(array)
     return pyvai.Tensor.from_numpy(np.ascontiguousarray(array, dtype=np.float32))
 
 
-def _net(make, slots, params):
+def _net(make, slots, params, io="f32"):
+    dtype = pyvai.Dtype.F16 if io == "f16" else pyvai.Dtype.F32
+
     class Net(pyvai.NeuralNet):
         def __init__(self):
-            super().__init__(w_default_dtype=pyvai.Dtype.F32, o_default_dtype=pyvai.Dtype.F32)
+            super().__init__(w_default_dtype=dtype, o_default_dtype=dtype)
             self.node = make()
             self.input(slots[0]) - slots[0] / self.node - self.output("out0")
             for slot in slots[1:]:
@@ -126,7 +153,10 @@ def _forward(net, fed, out):
 
 
 def _expected(ref, fed, params):
-    args = {k: torch.from_numpy(a.astype(np.float64)) for k, a in {**fed, **params}.items()}
+    args = {
+        k: torch.from_numpy(a.astype(np.int64 if a.dtype == np.uint32 else np.float64))
+        for k, a in {**fed, **params}.items()
+    }
     want = ref(**args)
     return want.numpy() if isinstance(want, torch.Tensor) else np.asarray(want)
 
@@ -138,4 +168,6 @@ def _compare(got, want, tol, out, what):
     elif out == "f16":
         np.testing.assert_array_equal(got, want.astype(np.float16), err_msg=what)
     else:
-        np.testing.assert_allclose(got, want, rtol=tol[0], atol=tol[1], err_msg=what)
+        np.testing.assert_allclose(
+            got.astype(np.float64), want, rtol=tol[0], atol=tol[1], err_msg=what
+        )
