@@ -136,3 +136,16 @@ def test_scatter_reduce_shuffled_rows_fail():
             ),
             tol=FP32,
         )
+
+
+def test_scatter_reduce_past_the_dispatch_y_limit():
+    # 70000 segments: more than the 65535 workgroups a y dimension promises.
+    index = np.random.default_rng(8).integers(0, 70000, 140000)
+    check_node(
+        lambda: nodes.ScatterReduceNode(mean=False, include_self=False),
+        {"in0": (140000, 2), "segments": u32(pyvai.sparse_segments(index, 70000))},
+        lambda in0, segments: torch.zeros(70000, 2, dtype=in0.dtype).index_add_(
+            0, torch.from_numpy(index), in0
+        ),
+        tol=FP32,
+    )

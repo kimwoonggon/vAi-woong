@@ -63,3 +63,14 @@ def test_row_gather_shuffled_index_fails():
             lambda in0, index: in0[torch.arange(64)],
             tol=EXACT,
         )
+
+
+def test_row_gather_past_the_dispatch_y_limit():
+    # 70000 output rows: more than the 65535 workgroups a y dimension promises.
+    index = np.random.default_rng(5).integers(0, 1000, 70000)
+    check_node(
+        nodes.RowGatherNode,
+        {"in0": (1000, 4), "index": u32(index)},
+        gather,
+        tol=EXACT,
+    )

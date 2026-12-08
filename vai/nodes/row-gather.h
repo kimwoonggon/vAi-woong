@@ -91,7 +91,7 @@ inline void RowGather::run(eva::CommandBuffer cmdBuff)
     cmdBuff.bindPipeline(pipe)
         .bindDescSets({ descSet })
         .setPushConstants(0, sizeof(constants), &constants)
-        .dispatch2(rowUnits, count)
+        .dispatch(CEIL_DIV(rowUnits, 64u), std::min(count, device().maxComputeWorkGroupCount()[1]))
         .barrier(eva::SYNC_SCOPE::COMPUTE_WRITE / outBuf / eva::SYNC_SCOPE::COMPUTE_READ);
 }
 

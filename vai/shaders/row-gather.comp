@@ -7,8 +7,9 @@
    scalar aliases; vecElems, the widest that divides a row, picks one. The
    value converts when typeO != typeI.
  - index is uint32, the raw bits of an F32 tensor.
- - Dispatch (host): dispatch2(rowUnits, count), x across a row (vecElems units),
-   y one output row.
+ - Dispatch (host): (ceil(rowUnits / 64), min(count, maxY)), x across a row
+   (vecElems units); workgroup row y takes output rows y, y + gridY, ... so a
+   count past the device's y limit (a subdivided voxel set) still fits.
 =============================================================================*/
 #version 450
 #extension GL_GOOGLE_include_directive : require
@@ -57,12 +58,8 @@ vec4 readI(uint s)
     return vec4(float(bI_f16_v1[s]), 0.0, 0.0, 0.0);
 }
 
-void main()
+void gatherRow(uint w, uint n)
 {
-    uint w = gl_GlobalInvocationID.x;   // unit within the row
-    uint n = gl_GlobalInvocationID.y;   // output row
-    if (w >= rowUnits || n >= count) return;
-
     uint src = index[n];
     uint d = n * rowUnits + w;
 
@@ -98,4 +95,12 @@ void main()
         else if (vecElems == 2) bO_f16_v2[d] = f16vec2(v.xy);
         else                    bO_f16_v1[d] = float16_t(v.x);
     }
+}
+
+void main()
+{
+    uint w = gl_GlobalInvocationID.x;   // unit within the row
+    if (w >= rowUnits) return;
+    for (uint n = gl_WorkGroupID.y; n < count; n += gl_NumWorkGroups.y)
+        gatherRow(w, n);
 }

@@ -115,7 +115,7 @@ inline void ScatterReduce::run(eva::CommandBuffer cmdBuff)
     cmdBuff.bindPipeline(pipe)
         .bindDescSets({ descSet })
         .setPushConstants(0, sizeof(constants), &constants)
-        .dispatch2(rowUnits, segments)
+        .dispatch(CEIL_DIV(rowUnits, 64u), std::min(segments, device().maxComputeWorkGroupCount()[1]))
         .barrier(eva::SYNC_SCOPE::COMPUTE_WRITE / outBuf / eva::SYNC_SCOPE::COMPUTE_READ);
 }
 

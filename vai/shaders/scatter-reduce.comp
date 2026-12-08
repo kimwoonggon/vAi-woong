@@ -9,7 +9,8 @@
    scalar aliases; vecElems, the widest that divides a row, picks one.
  - Each thread owns one output (segment, vecElems columns) and adds its rows in
    table order: no atomics, deterministic.
- - Dispatch (host): dispatch2(rowUnits, S), x across a row, y one segment.
+ - Dispatch (host): (ceil(rowUnits / 64), min(S, maxY)), x across a row;
+   workgroup row y takes segments y, y + gridY, ... (S past the y limit fits).
 =============================================================================*/
 #version 450
 #extension GL_GOOGLE_include_directive : require
@@ -59,12 +60,8 @@ vec4 readI(uint s)
     return vec4(float(bI_f16_v1[s]), 0.0, 0.0, 0.0);
 }
 
-void main()
+void reduceSegment(uint w, uint s)
 {
-    uint w = gl_GlobalInvocationID.x;   // unit within the row
-    uint s = gl_GlobalInvocationID.y;   // segment
-    if (w >= rowUnits || s >= S) return;
-
     uint begin = table[s];
     uint end   = table[s + 1u];
     vec4 acc = vec4(0.0);
@@ -90,4 +87,12 @@ void main()
         else if (vecElems == 2) bO_f16_v2[d] = f16vec2(acc.xy);
         else                    bO_f16_v1[d] = float16_t(acc.x);
     }
+}
+
+void main()
+{
+    uint w = gl_GlobalInvocationID.x;   // unit within the row
+    if (w >= rowUnits) return;
+    for (uint s = gl_WorkGroupID.y; s < S; s += gl_NumWorkGroups.y)
+        reduceSegment(w, s);
 }
