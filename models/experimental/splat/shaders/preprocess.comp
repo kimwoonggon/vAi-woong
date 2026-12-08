@@ -1,0 +1,130 @@
+/*=============================================================================
+ preprocess.comp: activate, project and cull each Gaussian (EWA splatting).
+ Inputs (fp32): means [N,3], scales [N,3] (log), quats [N,4] (w,x,y,z, any
+   norm), opacities [N] (logit), colors [N,3] (SH degree 0 or linear RGB),
+   camera [20] = world-to-camera 4x4 (row-major, OpenCV axes: x right,
+   y down, z forward), fx, fy, cx, cy.
+ Outputs, for a visible Gaussian g (the others get tiles[g] = 0 and nothing else):
+   geom[2g]   = (x, y, conicA, conicB)   pixel centre, inverse 2D covariance
+   geom[2g+1] = (conicC, opacity, rectX, rectY)
+                rectX/Y: uint bits, tile range [min, max) as min | max << 16
+   depth[g]   = camera z
+   rgb[g]     = (r, g, b, 0)
+   tiles[g]   = the number of 16x16 tiles the 3-sigma box touches (uint)
+ Dispatch: linear groups of 256, ceil(N / 256).
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "splat-common.h"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint shColors = 1;   // 1: colors are SH degree-0 coefficients
+
+layout(set = 0, binding = 0) readonly buffer MEANS { float means[]; };
+layout(set = 0, binding = 1) readonly buffer SCALES { float scales[]; };
+layout(set = 0, binding = 2) readonly buffer QUATS { vec4 quats[]; };
+layout(set = 0, binding = 3) readonly buffer OPACITIES { float opacities[]; };
+layout(set = 0, binding = 4) readonly buffer COLORS { float colors[]; };
+layout(set = 0, binding = 5) readonly buffer CAMERA { float camera[]; };
+layout(set = 0, binding = 6) writeonly buffer GEOM { uvec4 geomBits[]; };   // floats as bits, and the rect
+layout(set = 0, binding = 7) writeonly buffer DEPTH { float depth[]; };
+layout(set = 0, binding = 8) writeonly buffer RGB { vec4 rgb[]; };
+layout(set = 0, binding = 9) writeonly buffer TILES { uint tiles[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint N;
+    uint width;
+    uint height;
+    uint tilesX;
+    uint tilesY;
+    float nearPlane;
+    float eps2d;   // low-pass dilation added to the 2D covariance's diagonal
+};
+
+const float SH_C0 = 0.28209479177387814;
+
+void main()
+{
+    uint g = linearGroup() * 256u + gl_LocalInvocationID.x;
+    if (g >= N)
+        return;
+    tiles[g] = 0u;
+
+    // World to camera. W is the view rotation, rows camera[0..2], [4..6], [8..10].
+    mat3 W = transpose(mat3(camera[0], camera[1], camera[2],
+                            camera[4], camera[5], camera[6],
+                            camera[8], camera[9], camera[10]));
+    vec3 t = vec3(camera[3], camera[7], camera[11]);
+    float fx = camera[16], fy = camera[17], cx = camera[18], cy = camera[19];
+
+    vec3 p = W * vec3(means[3u * g], means[3u * g + 1u], means[3u * g + 2u]) + t;
+    if (p.z < nearPlane)
+        return;
+
+    float opacity = 1.0 / (1.0 + exp(-opacities[g]));
+    if (opacity < SPLAT_ALPHA_MIN)
+        return;
+
+    // 3D covariance R S S^T R^T, R from the normalized quaternion (w, x, y, z).
+    vec4 q = quats[g];
+    q *= inversesqrt(dot(q, q));
+    float w = q.x, x = q.y, y = q.z, z = q.w;
+    mat3 R = mat3(   // columns
+        1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y),
+        2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x),
+        2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y));
+    vec3 s = exp(vec3(scales[3u * g], scales[3u * g + 1u], scales[3u * g + 2u]));
+    mat3 M = mat3(R[0] * s.x, R[1] * s.y, R[2] * s.z);
+    mat3 V = W * (M * transpose(M)) * transpose(W);
+
+    // Perspective Jacobian at the centre, its x/y clamped to 1.3x the field of view.
+    float rz = 1.0 / p.z;
+    float limXPos = (float(width) - cx) / fx + 0.3 * (0.5 * float(width) / fx);
+    float limXNeg = cx / fx + 0.3 * (0.5 * float(width) / fx);
+    float limYPos = (float(height) - cy) / fy + 0.3 * (0.5 * float(height) / fy);
+    float limYNeg = cy / fy + 0.3 * (0.5 * float(height) / fy);
+    float tx = p.z * min(limXPos, max(-limXNeg, p.x * rz));
+    float ty = p.z * min(limYPos, max(-limYNeg, p.y * rz));
+    // J's rows: (fx/z, 0, -fx tx/z^2), (0, fy/z, -fy ty/z^2)
+    vec3 j0 = vec3(fx * rz, 0.0, -fx * tx * rz * rz);
+    vec3 j1 = vec3(0.0, fy * rz, -fy * ty * rz * rz);
+    vec3 Vj0 = V * j0, Vj1 = V * j1;
+    float a = dot(j0, Vj0) + eps2d;
+    float b = dot(j0, Vj1);
+    float c = dot(j1, Vj1) + eps2d;
+    float det = a * c - b * b;
+    if (det <= 0.0)
+        return;
+
+    float radiusX = ceil(3.0 * sqrt(a));
+    float radiusY = ceil(3.0 * sqrt(c));
+    if (radiusX <= 0.0 && radiusY <= 0.0)
+        return;
+    vec2 mean2d = vec2(fx * p.x * rz + cx, fy * p.y * rz + cy);
+    if (mean2d.x + radiusX <= 0.0 || mean2d.x - radiusX >= float(width) ||
+        mean2d.y + radiusY <= 0.0 || mean2d.y - radiusY >= float(height))
+        return;
+
+    float tileSize = float(SPLAT_TILE);
+    int minX = clamp(int(floor((mean2d.x - radiusX) / tileSize)), 0, int(tilesX));
+    int minY = clamp(int(floor((mean2d.y - radiusY) / tileSize)), 0, int(tilesY));
+    int maxX = clamp(int(ceil((mean2d.x + radiusX) / tileSize)), 0, int(tilesX));
+    int maxY = clamp(int(ceil((mean2d.y + radiusY) / tileSize)), 0, int(tilesY));
+    uint count = uint(maxX - minX) * uint(maxY - minY);
+    if (count == 0u)
+        return;
+
+    vec3 color = vec3(colors[3u * g], colors[3u * g + 1u], colors[3u * g + 2u]);
+    if (shColors != 0u)
+        color = max(color * SH_C0 + 0.5, vec3(0.0));
+
+    float invDet = 1.0 / det;
+    // The rect words go out as uints: as floats they would be denormals, which a
+    // float move may flush.
+    geomBits[2u * g] = floatBitsToUint(vec4(mean2d, c * invDet, -b * invDet));
+    geomBits[2u * g + 1u] = uvec4(floatBitsToUint(a * invDet), floatBitsToUint(opacity),
+                                  uint(minX) | (uint(maxX) << 16), uint(minY) | (uint(maxY) << 16));
+    depth[g] = p.z;
+    rgb[g] = vec4(color, 0.0);
+    tiles[g] = count;
+}

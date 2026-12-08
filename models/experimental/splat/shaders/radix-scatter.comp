@@ -1,0 +1,87 @@
+/*=============================================================================
+ radix-scatter.comp: the stable scatter of one 8-bit LSD radix pass.
+ Each workgroup moves its block of 4096 (key, value) pairs, 256 at a time, to
+   offsets[digit * numBlocks + block] + (rank among the block's equal digits)
+ offsets is the exclusive scan of radix-count.comp's histogram. The rank keeps
+ input order (stable): a bit per element in a per-digit mask, counted below
+ the element's own bit. Bins are one per thread, so digit d's mask is
+ flags[d * 8 .. d * 8 + 7] (256 bits).
+ Dispatch: linear groups, numBlocks.
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "splat-common.h"
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer KEYS_IN { uvec2 keysIn[]; };
+layout(set = 0, binding = 1) readonly buffer VALUES_IN { uint valuesIn[]; };
+layout(set = 0, binding = 2) writeonly buffer KEYS_OUT { uvec2 keysOut[]; };
+layout(set = 0, binding = 3) writeonly buffer VALUES_OUT { uint valuesOut[]; };
+layout(set = 0, binding = 4) readonly buffer OFFSETS { uint offsets[]; };
+layout(set = 0, binding = 5) readonly buffer COUNT { uint countBuf[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint word;
+    uint shift;
+    uint numBlocks;
+};
+
+shared uint digitOffset[256];
+shared uint flags[256 * 8];
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint block = linearGroup();
+    uint count = countBuf[0];
+    uint start = block * 4096u;
+    if (start >= count)   // uniform over the workgroup
+        return;
+
+    digitOffset[tid] = offsets[tid * numBlocks + block];
+    uint flagWord = tid / 32u;
+    uint flagBit = 1u << (tid % 32u);
+
+    for (uint i = 0; i < 16u; ++i)
+    {
+        uint chunk = start + i * 256u;
+        if (chunk >= count)   // uniform
+            break;
+
+        for (uint k = 0; k < 8u; ++k)
+            flags[tid * 8u + k] = 0u;
+        barrier();
+
+        uint index = chunk + tid;
+        bool valid = index < count;
+        uvec2 key = uvec2(0u);
+        uint value = 0u, digit = 0u, base = 0u;
+        if (valid)
+        {
+            key = keysIn[index];
+            value = valuesIn[index];
+            digit = (key[word] >> shift) & 255u;
+            base = digitOffset[digit];
+            atomicOr(flags[digit * 8u + flagWord], flagBit);
+        }
+        barrier();
+
+        if (valid)
+        {
+            uint rank = 0u, total = 0u;
+            for (uint k = 0; k < 8u; ++k)
+            {
+                uint bits = flags[digit * 8u + k];
+                uint all = bitCount(bits);
+                rank += k < flagWord ? all : (k == flagWord ? bitCount(bits & (flagBit - 1u)) : 0u);
+                total += all;
+            }
+            keysOut[base + rank] = key;
+            valuesOut[base + rank] = value;
+            if (rank == total - 1u)   // the digit's last element moves the base on
+                digitOffset[digit] = base + total;
+        }
+        barrier();
+    }
+}

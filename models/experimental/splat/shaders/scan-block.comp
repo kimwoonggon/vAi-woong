@@ -1,0 +1,70 @@
+/*=============================================================================
+ scan-block.comp: exclusive prefix sum of uint32, 1024 elements per workgroup.
+   dst[dstOff + i] = sum(src[srcOff + j], j < i within the workgroup's block)
+   sums[sumsOff + wg] = the block's total
+ src and dst may be the same buffer and offset (each thread reads its four
+ elements before it writes them). Dispatch: linear groups, ceil(n / 1024).
+ scan-add.comp then adds the scanned block totals.
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "splat-common.h"
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer SRC { uint src[]; };
+layout(set = 0, binding = 1) buffer DST { uint dst[]; };
+layout(set = 0, binding = 2) buffer SUMS { uint sums[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n;
+    uint srcOff;
+    uint dstOff;
+    uint sumsOff;
+};
+
+shared uint subgroupTotals[256];
+
+void main()
+{
+    // Subgroup order, so the subgroup scan runs over consecutive elements.
+    uint tid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    uint wg = linearGroup();
+    uint base = wg * 1024u + tid * 4u;
+
+    uint v[4];
+    uint local = 0;
+    for (uint i = 0; i < 4u; ++i)
+    {
+        v[i] = base + i < n ? src[srcOff + base + i] : 0u;
+        local += v[i];
+    }
+
+    uint within = subgroupExclusiveAdd(local);
+    uint total = subgroupAdd(local);
+    if (subgroupElect())
+        subgroupTotals[gl_SubgroupID] = total;
+    barrier();
+    if (tid == 0)
+    {
+        uint running = 0;
+        for (uint s = 0; s < gl_NumSubgroups; ++s)
+        {
+            uint t = subgroupTotals[s];
+            subgroupTotals[s] = running;
+            running += t;
+        }
+        sums[sumsOff + wg] = running;
+    }
+    barrier();
+
+    uint prefix = subgroupTotals[gl_SubgroupID] + within;
+    for (uint i = 0; i < 4u; ++i)
+    {
+        if (base + i < n)
+            dst[dstOff + base + i] = prefix;
+        prefix += v[i];
+    }
+}

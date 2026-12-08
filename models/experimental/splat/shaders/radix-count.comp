@@ -1,0 +1,45 @@
+/*=============================================================================
+ radix-count.comp: one 8-bit digit histogram per block of 4096 keys.
+   hist[digit * numBlocks + block] = keys in the block with that digit
+ Keys are uvec2 (low word, high word); the digit is (key[word] >> shift) & 255.
+ Only the first count = countBuf[0] keys are sorted; a block past it writes zeros.
+ The bin-major layout makes one exclusive scan of hist give every block's
+ scatter offset per digit (radix-scatter.comp).
+ Dispatch: linear groups, numBlocks = ceil(capacity / 4096).
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "splat-common.h"
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer KEYS { uvec2 keys[]; };
+layout(set = 0, binding = 1) writeonly buffer HIST { uint hist[]; };
+layout(set = 0, binding = 2) readonly buffer COUNT { uint countBuf[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint word;
+    uint shift;
+    uint numBlocks;
+};
+
+shared uint bins[256];
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint block = linearGroup();
+    bins[tid] = 0u;
+    barrier();
+
+    uint count = countBuf[0];
+    uint start = block * 4096u;
+    for (uint i = 0; i < 16u; ++i)
+    {
+        uint index = start + i * 256u + tid;
+        if (index < count)
+            atomicAdd(bins[(keys[index][word] >> shift) & 255u], 1u);
+    }
+    barrier();
+    hist[tid * numBlocks + block] = bins[tid];
+}

@@ -1,0 +1,60 @@
+/*=============================================================================
+ emit-keys.comp: one (key, value) pair per tile each Gaussian touches.
+   key = tile id << 32 | depth bits, stored as uvec2(depth bits, tile id)
+   value = Gaussian index
+ Gaussian g writes its pairs at offsets[g] (exclusive scan of tiles), row-major
+ over its tile rectangle. Pairs past `capacity` are dropped.
+   stats[0] = min(total, capacity), the pairs written: what the sort reads
+   stats[1] = total, the pairs asked for; stats[0] < stats[1] means overflow
+   stats[2] = capacity
+ Depths are positive (near-plane culled), so their float bits order as uints.
+ Dispatch: linear groups of 256, ceil(N / 256).
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "splat-common.h"
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer GEOM { uvec4 geomBits[]; };
+layout(set = 0, binding = 1) readonly buffer DEPTH { float depth[]; };
+layout(set = 0, binding = 2) readonly buffer TILES { uint tiles[]; };
+layout(set = 0, binding = 3) readonly buffer OFFSETS { uint offsets[]; };
+layout(set = 0, binding = 4) writeonly buffer KEYS { uvec2 keys[]; };
+layout(set = 0, binding = 5) writeonly buffer VALUES { uint values[]; };
+layout(set = 0, binding = 6) writeonly buffer STATS { uint stats[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint N;
+    uint tilesX;
+    uint capacity;
+};
+
+void main()
+{
+    uint g = linearGroup() * 256u + gl_LocalInvocationID.x;
+    if (g == 0u)
+    {
+        uint total = offsets[N - 1u] + tiles[N - 1u];
+        stats[0] = min(total, capacity);
+        stats[1] = total;
+        stats[2] = capacity;
+        stats[3] = 0u;
+    }
+    if (g >= N || tiles[g] == 0u)
+        return;
+
+    uvec4 g1 = geomBits[2u * g + 1u];
+    uint rectX = g1.z, rectY = g1.w;
+    uint minX = rectX & 0xffffu, maxX = rectX >> 16;
+    uint minY = rectY & 0xffffu, maxY = rectY >> 16;
+    uint depthBits = floatBitsToUint(depth[g]);
+    uint slot = offsets[g];
+    for (uint ty = minY; ty < maxY; ++ty)
+        for (uint tx = minX; tx < maxX; ++tx, ++slot)
+            if (slot < capacity)
+            {
+                keys[slot] = uvec2(depthBits, ty * tilesX + tx);
+                values[slot] = g;
+            }
+}

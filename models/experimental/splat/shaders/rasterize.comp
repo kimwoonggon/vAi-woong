@@ -1,0 +1,97 @@
+/*=============================================================================
+ rasterize.comp: front-to-back alpha blending, one workgroup per 16x16 tile.
+ For pixel centre p and each Gaussian of the tile in depth order:
+   sigma = 0.5 (A dx^2 + C dy^2) + B dx dy,  d = mean - p
+   alpha = min(0.99, opacity * exp(-sigma)); skipped if sigma < 0 or alpha < 1/255
+   stop before a Gaussian that would take T to 1e-4 or below
+   color += rgb * alpha * T;  T *= 1 - alpha
+ out[y, x] = (color + T * background, 1 - T), RGBA fp32.
+ The tile's Gaussians are staged through shared memory 256 at a time; the
+ workgroup leaves once every pixel is done.
+ Dispatch: (tilesX, tilesY).
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "splat-common.h"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) readonly buffer VALUES { uint values[]; };
+layout(set = 0, binding = 1) readonly buffer RANGES { uvec2 ranges[]; };
+layout(set = 0, binding = 2) readonly buffer GEOM { vec4 geom[]; };
+layout(set = 0, binding = 3) readonly buffer RGB { vec4 rgb[]; };
+layout(set = 0, binding = 4) writeonly buffer OUT { vec4 image[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint height;
+    uint tilesX;
+    float bgR;
+    float bgG;
+    float bgB;
+};
+
+shared vec4 sGeom0[256];   // x, y, conicA, conicB
+shared vec2 sGeom1[256];   // conicC, opacity
+shared vec3 sRgb[256];
+shared uint doneCount;
+
+void main()
+{
+    uint tid = gl_LocalInvocationIndex;
+    uvec2 pixel = gl_WorkGroupID.xy * SPLAT_TILE + gl_LocalInvocationID.xy;
+    bool inside = pixel.x < width && pixel.y < height;
+    vec2 p = vec2(pixel) + 0.5;
+    uvec2 range = ranges[gl_WorkGroupID.y * tilesX + gl_WorkGroupID.x];
+
+    float T = 1.0;
+    vec3 color = vec3(0.0);
+    bool done = !inside;
+
+    for (uint batch = range.x; batch < range.y; batch += 256u)
+    {
+        if (tid == 0u)
+            doneCount = 0u;
+        barrier();
+        if (done)
+            atomicAdd(doneCount, 1u);
+        barrier();
+        if (doneCount == 256u)   // uniform
+            break;
+
+        uint index = batch + tid;
+        if (index < range.y)
+        {
+            uint g = values[index];
+            sGeom0[tid] = geom[2u * g];
+            sGeom1[tid] = geom[2u * g + 1u].xy;
+            sRgb[tid] = rgb[g].xyz;
+        }
+        barrier();
+
+        uint n = min(256u, range.y - batch);
+        for (uint j = 0; j < n && !done; ++j)
+        {
+            vec4 g0 = sGeom0[j];
+            vec2 g1 = sGeom1[j];
+            vec2 d = g0.xy - p;
+            float sigma = 0.5 * (g0.z * d.x * d.x + g1.x * d.y * d.y) + g0.w * d.x * d.y;
+            if (sigma < 0.0)
+                continue;
+            float alpha = min(SPLAT_ALPHA_MAX, g1.y * exp(-sigma));
+            if (alpha < SPLAT_ALPHA_MIN)
+                continue;
+            float nextT = T * (1.0 - alpha);
+            if (nextT <= SPLAT_T_MIN)
+            {
+                done = true;
+                break;
+            }
+            color += sRgb[j] * (alpha * T);
+            T = nextT;
+        }
+    }
+
+    if (inside)
+        image[pixel.y * width + pixel.x] = vec4(color + T * vec3(bgR, bgG, bgB), 1.0 - T);
+}
