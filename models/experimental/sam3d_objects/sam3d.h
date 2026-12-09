@@ -172,6 +172,7 @@ public:
 
     CondNet& condNet() { return *cond_; }
     FlowNet& flowNet() { return *flow_; }
+    FlowNet& flowNetUncond() { return *flowUncond_; }
     DecoderNet& decoderNet() { return *decoder_; }
 
     void load(const vai::Checkpoint& ckpt, const meta::Faults& faults = {})

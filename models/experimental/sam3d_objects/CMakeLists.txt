@@ -15,5 +15,8 @@ endif()
 # bench-sam3d-texture-ops — the SLAT flow's and decoder's heavy ops alone, at the shoe case's shapes
 add_executable(bench-sam3d-texture-ops bench/bench-texture-ops.cpp)
 
+# bench-sam3d-objects — the SS flow's wall time per evaluation and its kernels at the real shapes
+add_executable(bench-sam3d-objects bench/bench-flow.cpp)
+
 # sam3d-objects-run — one object for the desktop app (no verification; [vai3d] progress lines)
 add_executable(sam3d-objects-run run.cpp)
