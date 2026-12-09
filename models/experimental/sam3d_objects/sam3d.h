@@ -279,14 +279,15 @@ public:
     float cfgStrength() const { return samplerFaults.cfgStrength >= 0 ? samplerFaults.cfgStrength : cfg.cfgStrength; }
     double rescale() const { return samplerFaults.rescaleT >= 0 ? samplerFaults.rescaleT : cfg.rescaleT; }
 
-    // The guided velocity of step i at x (CFG where t * 1000 is in [0, 500]).
-    Latents guidedVelocity(const Latents& x, double t)
+    // The guided velocity at x, time t (CFG where t * 1000 is in [0, 500]). d: the shortcut
+    // step size (0: the plain flow); the shortcut (distilled) mode runs without CFG.
+    Latents guidedVelocity(const Latents& x, double t, double d = 0.0)
     {
-        Latents v = velocity(x, t, true);
-        const float w = cfgStrength();
+        Latents v = velocity(x, t, true, d);
+        const float w = d > 0.0 ? 0.0f : cfgStrength();
         if (w > 0 && t * cfg.timeScale >= 0.0 && t * cfg.timeScale <= cfg.cfgIntervalHi)
         {
-            const Latents u = velocity(x, t, false);
+            const Latents u = velocity(x, t, false, d);
             guide(v.shape, u.shape, w);
             for (uint32_t i = 0; i < 4; ++i)
                 guide(*v.pose(i), *u.pose(i), w);
@@ -294,24 +295,29 @@ public:
         return v;
     }
 
-    // One Euler step from x at step i of the schedule.
-    void step(Latents& x, uint32_t i, const std::vector<double>& ts)
+    // One Euler step from x at step i of the schedule ts (d: see guidedVelocity).
+    void step(Latents& x, uint32_t i, const std::vector<double>& ts, double d = 0.0)
     {
-        const Latents v = guidedVelocity(x, ts[i]);
+        const Latents v = guidedVelocity(x, ts[i], d);
         const double dt = ts[i + 1] - ts[i];
         eulerStep(x.shape, v.shape, dt);
         for (uint32_t k = 0; k < 4; ++k)
             eulerStep(*x.pose(k), *v.pose(k), dt);
     }
 
-    // The whole flow from the noise: 25 Euler steps.
-    Latents sample(Latents x)
+    // The whole flow from the noise: steps Euler steps (0: the model's 25) on the rescaled
+    // schedule. shortcut: the checkpoint's distilled mode, as the official
+    // sample_sparse_structure(use_distillation=True): d = 1 / steps into the d embedder,
+    // no CFG (one evaluation a step).
+    Latents sample(Latents x, uint32_t steps = 0, bool shortcut = false)
     {
         auto t0 = std::chrono::steady_clock::now();
-        const std::vector<double> ts = timeSchedule(cfg.steps, rescale());
-        for (uint32_t i = 0; i < cfg.steps; ++i)
+        const uint32_t n = steps ? steps : cfg.steps;
+        const std::vector<double> ts = timeSchedule(n, rescale());
+        const double d = shortcut ? 1.0 / n : 0.0;
+        for (uint32_t i = 0; i < n; ++i)
         {
-            step(x, i, ts);
+            step(x, i, ts, d);
             if (onStep)
                 onStep(i, ts[i], x);
         }

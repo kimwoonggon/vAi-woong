@@ -105,7 +105,7 @@ CONFIG = {
     "title": "SAM 3D Objects (geometry and texture)",
     "depends": ["models/experimental/sam3d_objects", "models/common.h", "vai", "external/eva"],
     "allowed_subdirs": ["groups", "bench"],
-    "targets": ["demo-sam3d-objects"],
+    "targets": ["demo-sam3d-objects", "sam3d-objects-run", "bench-sam3d-texture-ops"],
     "demo": "demo-sam3d-objects",
     # The determinism / finiteness run: the shoe case's inputs, no comparison.
     "raw_args": ["--case", "data/verify/conformance/sam3d_objects/shoe"],
