@@ -35,6 +35,8 @@ from ._pyvai import (
     MaxPool2dNode,
     AvgPool2dNode,
     NearestUpsampleNode,
+    Pad2dNode,
+    ResizeBilinearNode,
     # linear / normalization
     LinearNode,
     LayerNormNode,
@@ -78,6 +80,8 @@ __all__ = [
     "MaxPool2dNode",
     "AvgPool2dNode",
     "NearestUpsampleNode",
+    "Pad2dNode",
+    "ResizeBilinearNode",
     "LinearNode",
     "LayerNormNode",
     "RmsNormNode",
