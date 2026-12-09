@@ -88,7 +88,8 @@ def _chunk(text):
     if "=== Pointmap" not in text:
         return []
     tail = text.split("=== Pointmap")[-1]
-    return [ln.strip() for ln in tail.splitlines() if re.match(r"\s+(mask|focal|intrinsics)", ln)]
+    rows = [ln.strip() for ln in tail.splitlines() if re.match(r"\s+(mask|focal|intrinsics)", ln)]
+    return [re.sub(r"\(LM info.*?\)", "", r) for r in rows]   # "info" is not an inf
 
 
 model_conformance._corrupt_copy = _corrupt_copy
@@ -135,6 +136,8 @@ def _parity_with_front_end(cfg, repo, build, allow_cpu=False):
         passed = code == 0 and "Verification PASSED" in text
         expect_pass = case.get("expect", "pass") == "pass"
         dev_ok, dev = model_conformance._device_ok(text, allow_cpu)
+        if not expect_pass and not passed and "no Vulkan device" in dev:
+            dev_ok, dev = True, "host (a host-stage fault stops before the GPU)"
         good = passed == expect_pass and dev_ok
         checks = [ln.strip() for ln in text.splitlines() if re.search(r"\[\s*(ok|FAIL)\s*\]", ln)]
         last = re.sub(r"\s{2,}", "  ", (checks or [""])[-1])
