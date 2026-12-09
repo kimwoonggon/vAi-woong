@@ -876,7 +876,7 @@ inline Attention::PipeParamsFA appleFlashAttentionTile(uint32_t Dh, uint32_t nRo
 // Apple's register-tiled kernel (attention-fa-apple): a workgroup of 128 threads takes 64 query rows of one
 // head; S = Q K^T and O += P V each run in 4-row register tiles over 32-key blocks, the operands read from
 // device memory into registers and P passed by subgroup shuffles. On an M3 Pro (KosmicKrisp), FP16, Dh 64,
-// 16 heads, 3902 queries: self 3902 keys 70.7 -> 27.7 ms, cross 5496 keys 97.6 -> 39 ms (0.9 -> 2.2
+// 16 heads, 3902 queries: self 3902 keys 70.1 -> 28.4 ms, cross 5496 keys 98.4 -> 39.5 ms (0.9 -> 2.2
 // TFLOP/s; see attention-fa-apple.comp). It runs where it has everything the scalar tile has: no coopmat,
 // Dh 32 or 64, unpacked prefill (Tq > 8), no ring, and a grid of 32 tiles or more (no split-K). Masks, key
 // counts, GQA and Q's RoPE it reads as attention-fa does. VAI_ATTN_APPLE=0 keeps attention-fa (A/B runs).
