@@ -11,6 +11,10 @@
                bench-sam3d-objects micro [--fp32] [--repeats N]
                    one Linear / one Attention per net at the flow's shapes, GPU time
                    (min / median) and the achieved TFLOP/s
+               bench-sam3d-objects attnbench [--fp32] [--repeats N]
+                   Attention alone at the texture flow's shapes (shoe, 3902 tokens:
+                   self 3902 x 3902, cross 3902 x 5496) and the SS flow's, wall min /
+                   median and TFLOP/s (VAI_ATTN_APPLE=0 for attention-fa's)
                bench-sam3d-objects attncheck [--fp32]
                    the cross attention's output (Tq 4096, Tk 7528) against an fp64 host
                    reference on 64 queries per head: max / mean abs error (a tile
@@ -62,7 +66,7 @@ Args parse(int argc, char** argv)
                 throw std::invalid_argument(s + " needs a value");
             return argv[++i];
         };
-        if (s == "flow" || s == "micro" || s == "device" || s == "attncheck" || s == "lincheck" || s == "linsweep")
+        if (s == "flow" || s == "micro" || s == "device" || s == "attncheck" || s == "attnbench" || s == "lincheck" || s == "linsweep")
             a.mode = s;
         else if (s == "--fp32")
             a.fp32 = true;
@@ -341,6 +345,18 @@ int runMicro(const Args& a)
     return 0;
 }
 
+int runAttnBench(const Args& a)
+{
+    const vai::Dtype dt = a.fp32 ? vai::Dtype::Fp32 : vai::Dtype::Fp16;
+    const vai::NeuralNetConfig c{ .wDefaultDtype = dt, .oDefaultDtype = dt };
+    printf("dtype %s, repeats %d\n", a.fp32 ? "FP32" : "FP16", a.repeats);
+    benchAttention(c, dt, "tex self", 3902, 3902, a.repeats);
+    benchAttention(c, dt, "tex cross", 3902, 5496, a.repeats);
+    benchAttention(c, dt, "self", 4096, 4096, a.repeats);
+    benchAttention(c, dt, "cross", 4096, 7528, a.repeats);
+    return 0;
+}
+
 int runAttnCheck(const Args& a)
 {
     const vai::Dtype dt = a.fp32 ? vai::Dtype::Fp32 : vai::Dtype::Fp16;
@@ -582,6 +598,8 @@ int main(int argc, char** argv)
             return runAttnCheck(a);
         if (a.mode == "micro")
             return runMicro(a);
+        if (a.mode == "attnbench")
+            return runAttnBench(a);
         if (a.mode == "lincheck")
             return runLinCheck(a);
         if (a.mode == "linsweep")

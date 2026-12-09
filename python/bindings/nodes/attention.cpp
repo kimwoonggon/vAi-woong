@@ -127,6 +127,22 @@ static void bindAttention(nb::module_& m)
             nb::keep_alive<1, 2>(),
             "Read the end_pos `cache` writes: K / V are its outK / outV, the keys its first "
             "count rows. Required with ring_keys.")
+        .def_prop_ro(
+            "kernel",
+            [](const PyAttention& self) -> const char* {
+                if (self.usingXe3())
+                    return "xe3";
+                if (!self.usingFa())
+                    return "naive";
+                if (self.usingApple())
+                    return "apple";
+                if (self.usingIntel())
+                    return "intel";
+                return self.usingCm() ? "cm" : "fa";
+            },
+            "The kernel the last forward's prepare() picked: \"fa\" (scalar flash attention), \"cm\" "
+            "(coopmat), \"intel\", \"apple\" (Apple's register-tiled kernel), \"xe3\" or \"naive\". Test "
+            "and bench use.")
         .def(
             "set_grid_width",
             [](PyAttention& self, uint32_t width) {
