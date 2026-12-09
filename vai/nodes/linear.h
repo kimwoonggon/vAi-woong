@@ -204,6 +204,7 @@ public:
         vai::Dtype iDtype = vai::Dtype::None;
         vai::Dtype wDtype = vai::Dtype::None;
         bool store = false;   // linear-tile / linear-cm: the epilogue in the store (storeInKernel_)
+        bool apple = false;   // linear-tile-apple (wgM 64, wgN 16 tN, wgK 32, tM 8; fp32 staging)
 
         PipeParamsTile() = default;
 
@@ -2577,6 +2578,53 @@ inline uint32_t otherLinearSlabWgSize(uint32_t K, uint32_t N, uint32_t sgSize, e
 
 
 /////////////////////////////////////////////////////////////////////////////////////////
+// Apple (MoltenVK, KosmicKrisp, Honeykrisp)
+/////////////////////////////////////////////////////////////////////////////////////////
+
+inline bool appleLinearDevice(eva::Device device)
+{
+    return device.vendorID() == eva::VENDOR_ID::APPLE || device.driverID() == eva::DRIVER_ID::MESA_HONEYKRISP;
+}
+
+// linear-tile-apple's tile: 128 threads, 64 rows x 16 tN columns, 32-deep k blocks,
+// 8 x tN outputs a thread, fp32 staging and accumulation (sparse-conv3d.comp's structure).
+inline Linear::PipeParamsTile appleLinearTileParams(uint32_t tN, Dtype iDtype, Dtype wDtype)
+{
+    Linear::PipeParamsTile t;
+    t.wgSize = 128u;
+    t.sgSize = 32u;
+    t.wgM = 64u;
+    t.wgN = 16u * tN;
+    t.wgK = 32u;
+    t.sgM = t.sgN = t.sgpM = t.sgpN = 0u;
+    t.sgpMIter = t.sgpNIter = 0u;
+    t.tM = 8u;
+    t.tN = tN;
+    t.apple = true;
+    t.iDtype = iDtype;
+    t.wDtype = wDtype;
+    return t;
+}
+
+// Whether a shape runs linear-tile-apple in place of ggml's mul_mm port: an Apple GPU
+// without coopmat and fp32 accumulation (an fp16 one asked for keeps the port).
+// Every tile shape (M > 8; the slab kernel keeps M <= 8): on an M3 Pro (KosmicKrisp)
+// over M 9..4096 x K / N 768..8192 it ran 1.0-4.2x the port's speed in fp16 (0.66 ->
+// 2.7 TFLOP/s at 4096 x 1024 x 3072) and 2.2-35x in fp32 (the port's fp32 staging,
+// 0.08 TFLOP/s); its three slowest shapes (M 32..128, K 1024) tied within 5%.
+// VAI_LINEAR_APPLE=0 keeps the port (A/B runs).
+inline bool useAppleLinearTile(uint32_t M, uint32_t N, uint32_t K, Dtype accDtype, eva::Device device)
+{
+    if (!appleLinearDevice(device) || ggmlCoopmatShape(device).valid() || accDtype == Dtype::Fp16)
+        return false;   // (prepare() also keeps the port for setAccDtype(Fp16), which reaches here as fp32)
+    if (const char* env = std::getenv("VAI_LINEAR_APPLE"); env && env[0] == '0')
+        return false;
+    (void)M; (void)N; (void)K;
+    return true;
+}
+
+
+/////////////////////////////////////////////////////////////////////////////////////////
 // Tile, split count and slab size: the vendor decides
 /////////////////////////////////////////////////////////////////////////////////////////
 
@@ -2598,6 +2646,12 @@ inline Linear::PipeParamsTile selectLinearTile(
         splitCount = amdLinearSplitCount(M, N, K, t, device);
         return t;
     default:
+        if (useAppleLinearTile(M, N, K, accDtype, device))
+        {
+            t = appleLinearTileParams(4u, iDtype, wDtype);
+            splitCount = 1;
+            return t;
+        }
         t = otherLinearTile(M, N, iDtype, wDtype, device);
         splitCount = otherLinearSplitCount(M, N, K, t, device);
         return t;
@@ -3093,6 +3147,11 @@ inline void Linear::prepare()
             const Dtype cmAccDtype =
                 accDtype == Dtype::Fp16 && !ggmlCoopmatShape(device()).accF16 ? Dtype::Fp32 : accDtype;
             PipeParamsTile t = selectLinearTile(M, N, K, iDtype, wDtype, oDtype, cmAccDtype, device(), pickedSplits);
+            if (t.apple && accDtype == Dtype::Fp16)   // linear-tile-apple accumulates in fp32 only: the port's fp16
+            {
+                t = otherLinearTile(M, N, iDtype, wDtype, device());
+                pickedSplits = otherLinearSplitCount(M, N, K, t, device());
+            }
             // With Rows, linear-cm-amd also allocates one uvec4 in inputLds4 and one f16vec4 in laneInput.
             constexpr uint32_t amdRowsExtraBytes = 16u + 8u;
             if (chip == AmdLinearDevice::StrixPoint && t.strix &&
@@ -3239,7 +3298,8 @@ inline void Linear::prepare()
                 // is selected. Heuristic splits are multiples of 256, so only wgK
                 // among the key moves this. linear-cm-nv masks the K tail per
                 // k-block instead and takes a load-width code (nvCmLoadCode).
-                const bool aligned = (K % t.wgK == 0) && (splitSize % t.wgK == 0);
+                const bool aligned =
+                    t.apple ? (K % 4u == 0u && splitSize % 4u == 0u) : (K % t.wgK == 0 && splitSize % t.wgK == 0);
                 const uint32_t loadCode = t.kTailMasked ? nvCmLoadCode(K, splitSize) : (aligned ? 1u : 0u);
 
                 // Robustness folds the loaders' row-tail guards away (spec 12):
@@ -3253,10 +3313,25 @@ inline void Linear::prepare()
 
                 // Loader constraints, common to both tile kernels (they share
                 // the cooperative loaders).
-                if (!t.lane && !t.strix)
+                if (!t.lane && !t.strix && !t.apple)
                     VAI_ASSERT(tileLoadersFit(t, loadCode));
 
-                if (t.lane || t.strix)   // linear-cm-amd
+                if (t.apple)
+                {
+                    // clang-format off
+                    eva::SpecializationConstant spec{
+                        eva::constant_id<0>(t.tN),                                // tN
+                        eva::constant_id<1>(t.store && config_.glu ? 1u : 0u),    // glu
+                        eva::constant_id<SPEC_ID_TYPE_O>(oDtype),                 // typeO
+                        eva::constant_id<SPEC_ID_TYPE_I>(iDtype),                 // typeI
+                        eva::constant_id<SPEC_ID_TYPE_W>(wDtype),                 // typeW
+                        eva::constant_id<SPEC_ID_ALIGNED>(aligned ? 1u : 0u)      // aligned (vec4 loads)
+                    };
+                    // clang-format on
+                    addStoreConstants(spec, bDtype, biasElems, residualElems);
+                    pipeTile = pipelinePool().request("linear-tile-apple", std::move(spec));
+                }
+                else if (t.lane || t.strix)   // linear-cm-amd
                 {
                     const WeightLayout layout =
                         t.lane ? (t.lane->packed ? WeightLayout::PermuteN : WeightLayout::Rows) : t.strix->weights;
@@ -3505,8 +3580,9 @@ inline void Linear::run(eva::CommandBuffer cmdBuff)
     else
     {
         const TileGrid grid(M, N, pipeParamsTile.wgM, pipeParamsTile.wgN);
-        gx = grid.tilesN;
-        gy = grid.tilesM;
+        // linear-tile-apple walks M tiles along x, as sparse-conv3d.comp does.
+        gx = pipeParamsTile.apple ? grid.tilesM : grid.tilesN;
+        gy = pipeParamsTile.apple ? grid.tilesN : grid.tilesM;
     }
 
     const bool reduce = needReducePass();
