@@ -1,0 +1,66 @@
+/*=============================================================================
+ resize-bilinear.comp:
+     O[c, y, x] = bilinear sample of I[c] at (sy, sx), align_corners = False:
+         s = max(scale * (d + 0.5) - 0.5, 0), i0 = int(s), i1 = min(i0 + 1, in - 1),
+         l1 = s - i0, l0 = 1 - l1
+     O = l0y (l0x I[y0, x0] + l1x I[y0, x1]) + l1y (l0x I[y1, x0] + l1x I[y1, x1])
+
+ - torch.nn.functional.interpolate(mode="bilinear", align_corners=False,
+   antialias=False); scale = in / out, formed in float by the host.
+ - CHW layout; the axes ahead of C are folded into C. Arithmetic in fp32.
+ - Dispatch (host): (Wo, Ho, C).
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "common/spec_constants.h"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(constant_id = SPEC_ID_TYPE_O) const uint typeO = 0u;
+layout(constant_id = SPEC_ID_TYPE_I) const uint typeI = 0u;
+
+layout(set = 0, binding = 0) restrict writeonly buffer O_BUF_F32 { float bO_f32[]; };
+layout(set = 0, binding = 0) restrict writeonly buffer O_BUF_F16 { float16_t bO_f16[]; };
+layout(set = 0, binding = 1) restrict readonly buffer I_BUF_F32 { float bI_f32[]; };
+layout(set = 0, binding = 1) restrict readonly buffer I_BUF_F16 { float16_t bI_f16[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint C;
+    uint Hi;
+    uint Wi;
+    uint Ho;
+    uint Wo;
+    float scaleH;
+    float scaleW;
+};
+
+float readI(uint i)
+{
+    return (typeI == DTYPE_F32) ? bI_f32[i] : float(bI_f16[i]);
+}
+
+void main()
+{
+    const uint x = gl_GlobalInvocationID.x;
+    const uint y = gl_GlobalInvocationID.y;
+    const uint c = gl_GlobalInvocationID.z;
+    if (x >= Wo || y >= Ho || c >= C) return;
+
+    const float sy = max(scaleH * (float(y) + 0.5) - 0.5, 0.0);
+    const float sx = max(scaleW * (float(x) + 0.5) - 0.5, 0.0);
+    const uint y0 = uint(sy), x0 = uint(sx);
+    const uint y1 = y0 + ((y0 < Hi - 1u) ? 1u : 0u);
+    const uint x1 = x0 + ((x0 < Wi - 1u) ? 1u : 0u);
+    const float ly1 = sy - float(y0), ly0 = 1.0 - ly1;
+    const float lx1 = sx - float(x0), lx0 = 1.0 - lx1;
+
+    const uint base = c * Hi * Wi;
+    const float v = ly0 * (lx0 * readI(base + y0 * Wi + x0) + lx1 * readI(base + y0 * Wi + x1)) +
+                    ly1 * (lx0 * readI(base + y1 * Wi + x0) + lx1 * readI(base + y1 * Wi + x1));
+
+    const uint o = (c * Ho + y) * Wo + x;
+    if (typeO == DTYPE_F32) bO_f32[o] = v;
+    else bO_f16[o] = float16_t(v);
+}
