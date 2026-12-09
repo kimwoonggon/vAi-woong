@@ -15,6 +15,13 @@
                    the cross attention's output (Tq 4096, Tk 7528) against an fp64 host
                    reference on 64 queries per head: max / mean abs error (a tile
                    change's accuracy)
+               bench-sam3d-objects lincheck [--fp32]
+                   Linear against an fp64 host reference: the tile kernel's shapes (K
+                   tails, odd N, just past the slab), bias, activations, the residual
+                   either side, the scale, the GLU and a split; max abs error relative
+                   to max |ref| per case (VAI_LINEAR_APPLE=0 for the mul_mm port's)
+               bench-sam3d-objects linsweep [--fp32] [--repeats N]
+                   Linear wall time over M = 9 .. 4096 at the flow's K / N and others
                bench-sam3d-objects device
                    what the Vulkan device reports (vendor, subgroup, coopmat, shared memory)
 =============================================================================*/
@@ -55,7 +62,7 @@ Args parse(int argc, char** argv)
                 throw std::invalid_argument(s + " needs a value");
             return argv[++i];
         };
-        if (s == "flow" || s == "micro" || s == "device" || s == "attncheck")
+        if (s == "flow" || s == "micro" || s == "device" || s == "attncheck" || s == "lincheck" || s == "linsweep")
             a.mode = s;
         else if (s == "--fp32")
             a.fp32 = true;
@@ -203,12 +210,14 @@ int runFlow(const Args& a)
 struct LinNet : public vai::NeuralNet
 {
     vai::node::Linear lin;
-    LinNet(const vai::NeuralNetConfig& c, uint32_t in, uint32_t out)
+    // tag: a timestamped node (Metal's counter heaps run out past ~32 tagged nets in one process)
+    LinNet(const vai::NeuralNetConfig& c, uint32_t in, uint32_t out, bool tag = true)
     : NeuralNet(c)
     , lin({ .inDim = in, .outDim = out })
     {
         input("in") - lin - output("out");
-        lin.setProfileTag("op");
+        if (tag)
+            lin.setProfileTag("op");
     }
 };
 
@@ -261,9 +270,9 @@ template <typename Net> Stats timeNet(Net& net, vai::TensorDict in, int repeats,
 }
 
 void benchLinear(const vai::NeuralNetConfig& c, vai::Dtype dt, const char* name, uint32_t M, uint32_t K, uint32_t N,
-                 int repeats)
+                 int repeats, bool tag = true)
 {
-    LinNet net(c, K, N);
+    LinNet net(c, K, N, tag);
     net.lin["weight"] = vai::Tensor({ N, K }, dt).setFloats(randomFloats(size_t(N) * K, 0.02f, 7));
     net.lin["bias"] = vai::Tensor({ N }, dt).setFloats(randomFloats(N, 0.02f, 8));
     vai::Tensor in = vai::Tensor({ M, K }, dt).setFloats(randomFloats(size_t(M) * K, 1.0f, 9));
@@ -390,6 +399,156 @@ int runAttnCheck(const Args& a)
     return 0;
 }
 
+/////////////////////////////////////////////////////////////////////////////////////////
+// lincheck / linsweep: Linear's accuracy and its shapes
+/////////////////////////////////////////////////////////////////////////////////////////
+
+struct LinCase
+{
+    const char* name;
+    uint32_t M, K, N;
+    bool bias = true;
+    vai::ActType act = vai::ActType::None;
+    bool residual = false;
+    vai::ResidualOrder order = vai::ResidualOrder::AfterActivation;
+    float scale = 1.0f;
+    bool glu = false;
+    uint32_t splitSize = 0;
+};
+
+struct LinCheckNet : public vai::NeuralNet
+{
+    vai::node::Linear lin;
+    LinCheckNet(const vai::NeuralNetConfig& c, const LinCase& k)
+    : NeuralNet(c)
+    , lin({ .inDim = k.K,
+            .outDim = k.N,
+            .acceptResidual = k.residual,
+            .residualOrder = k.order,
+            .actType = k.act,
+            .scalarScale = k.scale,
+            .splitSize = k.splitSize,
+            .glu = k.glu })
+    {
+        input("in") - lin - output("out");
+        if (k.residual)
+            input("r") - "residual"/lin;
+    }
+};
+
+double hostAct(vai::ActType a, double x)
+{
+    switch (a)
+    {
+    case vai::ActType::Relu: return std::max(0.0, x);
+    case vai::ActType::Gelu: return 0.5 * x * (1.0 + std::erf(x / std::sqrt(2.0)));
+    case vai::ActType::GeluTanh:
+        return 0.5 * x * (1.0 + std::tanh(std::sqrt(2.0 / M_PI) * (x + 0.044715 * x * x * x)));
+    case vai::ActType::Silu: return x / (1.0 + std::exp(-x));
+    case vai::ActType::Sigmoid: return 1.0 / (1.0 + std::exp(-x));
+    default: return x;
+    }
+}
+
+int runLinCheck(const Args& a)
+{
+    const vai::Dtype dt = a.fp32 ? vai::Dtype::Fp32 : vai::Dtype::Fp16;
+    const vai::NeuralNetConfig c{ .wDefaultDtype = dt, .oDefaultDtype = dt };
+    using vai::ActType;
+    using vai::ResidualOrder;
+    const LinCase cases[] = {
+        { "just past slab", 9, 256, 96 },
+        { "k tail vec4", 33, 1000, 100 },
+        { "k odd", 33, 101, 48, false },
+        { "odd n gelu-tanh", 64, 128, 100, false, ActType::GeluTanh },
+        { "relu", 33, 96, 48, true, ActType::Relu },
+        { "gelu", 130, 256, 72, true, ActType::Gelu },
+        { "residual after", 33, 64, 48, true, ActType::Relu, true, ResidualOrder::AfterActivation },
+        { "residual before", 33, 64, 48, true, ActType::Relu, true, ResidualOrder::BeforeActivation },
+        { "scale", 70, 192, 80, true, ActType::Silu, false, ResidualOrder::AfterActivation, 0.5f },
+        { "glu silu", 40, 256, 192, true, ActType::Silu, false, ResidualOrder::AfterActivation, 1.0f, true },
+        { "glu odd rows", 77, 96, 2 * 50, false, ActType::GeluTanh, false, ResidualOrder::AfterActivation, 1.0f, true },
+        { "split", 16, 256, 64, true, ActType::None, false, ResidualOrder::AfterActivation, 1.0f, false, 64 },
+        { "split k tail", 33, 1000, 48, false, ActType::None, false, ResidualOrder::AfterActivation, 1.0f, false, 100 },
+        { "split glu", 40, 512, 128, true, ActType::Silu, false, ResidualOrder::AfterActivation, 1.0f, true, 128 },
+        { "flow qkv", 4096, 1024, 3072 },
+        { "flow fc2 gelu-tanh", 4096, 4096, 1024, true, ActType::GeluTanh },
+    };
+    printf("lincheck %s (VAI_LINEAR_APPLE %s)\n", a.fp32 ? "FP32" : "FP16",
+           std::getenv("VAI_LINEAR_APPLE") ? std::getenv("VAI_LINEAR_APPLE") : "unset");
+    uint32_t seed = 100;
+    for (const LinCase& k : cases)
+    {
+        auto rounded = [&](std::vector<float>& v, const std::vector<uint32_t>& shape) {
+            vai::Tensor t = vai::Tensor(shape, dt).setFloats(v);
+            v = toFloats(t);
+            return t;
+        };
+        std::vector<float> wv = randomFloats(size_t(k.N) * k.K, 1.0f / std::sqrt(float(k.K)), seed++),
+                           xv = randomFloats(size_t(k.M) * k.K, 1.0f, seed++), bv = randomFloats(k.N, 0.5f, seed++),
+                           rv = randomFloats(size_t(k.M) * k.N, 1.0f, seed++);
+        LinCheckNet net(c, k);
+        net.lin["weight"] = rounded(wv, { k.N, k.K });
+        if (k.bias)
+            net.lin["bias"] = rounded(bv, { k.N });
+        vai::TensorDict in = { { "in", rounded(xv, { k.M, k.K }) } };
+        if (k.residual)
+            in["r"] = rounded(rv, { k.M, k.N });
+        vai::Tensor out;
+        net(in, { { "out", &out } });
+        net.sync();
+        const std::vector<float> o = toFloats(out);
+        const uint32_t H = k.glu ? k.N / 2u : k.N;
+        const uint32_t rowStep = k.M > 256u ? k.M / 64u : 1u;   // big shapes: 64 rows checked
+        double maxErr = 0, maxRef = 0;
+        bool finite = true;
+        std::vector<double> y(k.N);
+        for (uint32_t m = 0; m < k.M; m += rowStep)
+        {
+            for (uint32_t n = 0; n < k.N; ++n)
+            {
+                double d = k.bias ? bv[n] : 0.0;
+                for (uint32_t e = 0; e < k.K; ++e)
+                    d += double(xv[size_t(m) * k.K + e]) * wv[size_t(n) * k.K + e];
+                y[n] = d;
+            }
+            for (uint32_t n = 0; n < H; ++n)
+            {
+                double r;
+                if (k.glu)
+                    r = hostAct(k.act, y[n]) * y[H + n];
+                else
+                {
+                    const double res = k.residual ? rv[size_t(m) * k.N + n] : 0.0;
+                    r = k.order == ResidualOrder::BeforeActivation ? k.scale * hostAct(k.act, y[n] + res)
+                                                                   : k.scale * hostAct(k.act, y[n]) + res;
+                }
+                const float g = o[size_t(m) * H + n];
+                finite &= std::isfinite(g);
+                maxErr = std::max(maxErr, std::abs(r - g));
+                maxRef = std::max(maxRef, std::abs(r));
+            }
+        }
+        printf("  %-20s M=%-5u K=%-5u N=%-5u  max abs err %.3e  rel %.3e  (max |ref| %.3f)%s\n", k.name, k.M, k.K, k.N,
+               maxErr, maxErr / std::max(maxRef, 1e-30), maxRef, finite ? "" : "  NON-FINITE");
+    }
+    return 0;
+}
+
+int runLinSweep(const Args& a)
+{
+    const vai::Dtype dt = a.fp32 ? vai::Dtype::Fp32 : vai::Dtype::Fp16;
+    const vai::NeuralNetConfig c{ .wDefaultDtype = dt, .oDefaultDtype = dt };
+    printf("linsweep %s, repeats %d (VAI_LINEAR_APPLE %s)\n", a.fp32 ? "FP32" : "FP16", a.repeats,
+           std::getenv("VAI_LINEAR_APPLE") ? std::getenv("VAI_LINEAR_APPLE") : "unset");
+    const uint32_t kn[][2] = { { 1024, 1024 }, { 1024, 4096 }, { 4096, 1024 }, { 768, 768 }, { 2048, 8192 } };
+    const uint32_t ms[] = { 9, 16, 32, 64, 128, 256, 512, 1024, 4096 };
+    for (const auto& p : kn)
+        for (uint32_t M : ms)
+            benchLinear(c, dt, "sweep", M, p[0], p[1], a.repeats, /*tag*/ false);
+    return 0;
+}
+
 int runDevice()
 {
     eva::Device d = vai::getVaiDevice();
@@ -423,6 +582,10 @@ int main(int argc, char** argv)
             return runAttnCheck(a);
         if (a.mode == "micro")
             return runMicro(a);
+        if (a.mode == "lincheck")
+            return runLinCheck(a);
+        if (a.mode == "linsweep")
+            return runLinSweep(a);
         return runFlow(a);
     }
     catch (const std::exception& e)
