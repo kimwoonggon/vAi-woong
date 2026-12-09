@@ -15,7 +15,7 @@
                       path replayed, so FP32 sits at the points'
                       own error; ftol 1e-3 is loose, the same
                       path is what makes it land on the float
-               MASK   pixels whose mask > 0.5 flips                1e-4      limits below
+               MASK   pixels whose mask > 0.5 flips                1e-4      1e-3
                       (fraction of the image)
 
                Bit-identical to PyTorch is not reachable: the GPU sums in another
@@ -57,7 +57,8 @@ struct Limits
     Limit out = { 1e-4, 2e-2 };         // forward(): points and mask logits at the input size
     Limit solve = { 1e-4, 2e-2 };       // focal and shift, relative
     Limit points = { 1e-4, 2e-2 };      // infer()'s points where both are finite
-    Limit maskFlip = { 1e-4, 5e-3 };    // fraction of pixels whose mask differs
+    Limit maskFlip = { 1e-4, 1e-3 };    // fraction of pixels whose mask differs (FP16 measured <= 1.2e-4;
+                                        // a sigmoid before the threshold flips 5.3e-3 on human_object)
 };
 inline constexpr Limits kLimits{};
 

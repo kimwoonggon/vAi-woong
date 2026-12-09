@@ -27,7 +27,7 @@
                       shift and the normalized pointmaps follow
                       MoGe's own error (moge/verify.h); the images
                       and masks do not depend on it (exact tier)
-                      NaN pattern (MoGe's mask flips), fraction    1e-4      5e-3
+                      NaN pattern (MoGe's mask flips), fraction    1e-4      1e-3
 =============================================================================*/
 
 #include "front-end.h"
@@ -129,7 +129,7 @@ int main(int argc, char** argv)
                a.caseDir.c_str(), H, W);
 
         mg::Verifier v(a.caseDir, !a.fp32);
-        const double fp = a.fp32 ? 1e-4 : 2e-2, patternLim = a.fp32 ? 1e-4 : 5e-3;
+        const double fp = a.fp32 ? 1e-4 : 2e-2, patternLim = a.fp32 ? 1e-4 : 1e-3;
         auto failFast = [&] {
             if (!(a.verify && a.failFast && !v.passed()))
                 return false;

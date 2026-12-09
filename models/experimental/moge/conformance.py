@@ -43,11 +43,15 @@ MOGE_ONLY = ["human_object"]
 # head on blocks 19..22, pos_embed resized without DINOv2's + 0.1 offset, the input resizes without
 # antialiasing, the head's uv at aspect 1, the mask thresholded after a sigmoid, the shift solved to
 # convergence (not MINPACK's ftol 1e-3 path).
-MUTATIONS = ["no-layerscale", "shuffle-axes", "taps", "pos-offset", "no-antialias", "uv-square",
-             "sigmoid-mask", "tight-solve"]
-# Must fail (demo-sam3d-preprocess): the crop box one pixel off, the crop's outside read as NaN, the
-# masks resized bilinear, the scale from the object instead of the scene, MoGe's axes not flipped.
-PRE_MUTATIONS = ["bbox-off-by-one", "crop-pad-nan", "bilinear-mask", "object-scale", "no-axis-flip"]
+MUTATIONS = ["no-layerscale", "shuffle-axes", "taps", "pos-offset", "no-antialias", "uv-square"]
+# On human_object: shoe's mask is all on and its LM fit stops within ftol either way, so these two
+# faults cannot show there.
+MUTATIONS_HUMAN = ["sigmoid-mask", "tight-solve"]
+# Must fail (demo-sam3d-preprocess): the crop box one pixel off, the masks resized bilinear, the scale
+# from the object instead of the scene, MoGe's axes not flipped (on shoe); the crop's outside read as
+# NaN (on dog: shoe's crop box lies inside the image, so that fault cannot show there).
+PRE_MUTATIONS = ["bbox-off-by-one", "bilinear-mask", "object-scale", "no-axis-flip"]
+PRE_MUTATIONS_DOG = ["crop-pad-nan"]
 REF = [
     {"name": c, "script": "moge-reference.py", "args": ["--case", "{out}", "--out", "{out}/ref"]} for c in CASES
 ] + [
@@ -112,11 +116,12 @@ CONFIG = {
     "raw_args": ["--case", "data/verify/conformance/moge/shoe"],
     "corrupt_golden": "shoe",
     "references": REF,
-    "cases": _cases("shoe", [], MUTATIONS) + [c for name in CASES[1:] + MOGE_ONLY for c in _cases(name, [])],
+    "cases": _cases("shoe", [], MUTATIONS) + [c for name in CASES[1:] for c in _cases(name, [])]
+    + _cases("human_object", [], MUTATIONS_HUMAN),
 }
 
 # The front end (demo-sam3d-preprocess) on every case, and its must-fail mutations on shoe.
-PRE_CASES = [c for name in CASES for c in _cases(name, [], PRE_MUTATIONS if name == "shoe" else ())]
+PRE_CASES = [c for name in CASES for c in _cases(name, [], {"shoe": PRE_MUTATIONS, "dog": PRE_MUTATIONS_DOG}.get(name, ()))]
 
 
 def _parity_with_front_end(cfg, repo, build, allow_cpu=False):
