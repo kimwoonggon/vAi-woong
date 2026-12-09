@@ -90,10 +90,18 @@ add_library(vAi STATIC
 # Auto-detect and compile shaders
 eva_auto_compile_shaders(vAi ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 
-# Define shader output directory for runtime
+# Define shader output directory for runtime. VAI_SHADER_DIR, when set, names the folder
+# the program reads the .spv files from instead of the build's own (on a phone the build
+# path does not exist: the .spv files are pushed next to the programs).
+set(VAI_SHADER_DIR "" CACHE PATH "Run-time folder of vAi's .spv files (empty: the build's shaders/)")
+if(VAI_SHADER_DIR)
+    set(VAI_RUNTIME_SHADER_DIR "${VAI_SHADER_DIR}")
+else()
+    set(VAI_RUNTIME_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+endif()
 target_compile_definitions(vAi
 PUBLIC
-    SHADER_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/shaders"
+    SHADER_OUTPUT_DIR="${VAI_RUNTIME_SHADER_DIR}"
 )
 
 # Include directories. Only the repo root, so a header in another folder is spelled in full
@@ -115,6 +123,15 @@ PUBLIC
 # Models with kernels of their own
 ################################################################################
 add_subdirectory(models)
+if(VAI_SHADER_DIR)
+    # <VAI_SHADER_DIR>/models/<impl>/<model>, as on the phone.
+    set(remapped "")
+    foreach(def ${VAI_MODEL_SHADER_DEFINITIONS})
+        string(REGEX REPLACE "=\"?.*/([^/]+)/([^/]+)/shaders\"?$" "=\"${VAI_SHADER_DIR}/models/\\1/\\2\"" def "${def}")
+        list(APPEND remapped "${def}")
+    endforeach()
+    set(VAI_MODEL_SHADER_DEFINITIONS ${remapped})
+endif()
 add_compile_definitions(${VAI_MODEL_SHADER_DEFINITIONS})
 
 
