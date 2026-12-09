@@ -819,6 +819,58 @@ inline uint32_t intelFlashAttentionSplitK(
 
 
 /////////////////////////////////////////////////////////////////////////////////////////
+// Apple (MoltenVK, KosmicKrisp, Honeykrisp)
+/////////////////////////////////////////////////////////////////////////////////////////
+
+// Apple GPUs report shaderFloat16 (MoltenVK and KosmicKrisp on an M3 Pro), which
+// eva enables when reported but does not expose: f16 Q / K / V are taken as the
+// proof, since every f16 path vai runs there already depends on it.
+// TODO (eva): gate on the shaderFloat16 feature query.
+// With f16 inputs the shared Q and K / V tiles stay f16 (lossless: the inputs
+// already are; O and the softmax stay f32), and a 4-row by 16-key tile keeps
+// more workgroups resident in the 32 KB of shared memory. Measured on an M3 Pro
+// (KosmicKrisp) at Dh 64, 4096 queries: self-attention 322 -> 77 ms, cross over
+// 7528 keys 587 -> 140 ms, max abs error unchanged (9.7e-4 against fp64); 32 keys
+// a step ran the same, 64 keys 1.3x slower. f32 inputs keep f32 staging and the
+// default key tile and take the 4-row tile: 306 -> 170 ms, 571 -> 375 ms.
+// Decode-like dispatches (Tq <= 8, and the GQA-packing probe) keep the default
+// geometry, so a KV group's heads still pack into one tile.
+inline Attention::PipeParamsFA appleFlashAttentionTile(uint32_t Dh, uint32_t nRows, uint32_t nKv, uint32_t Tq,
+                                                       bool f16Inputs, eva::Device device)
+{
+    Attention::PipeParamsFA t = coopmatFlashAttentionTile(Dh, nRows, /*staging*/ false, device);
+    if (t.valid())
+        return t;
+
+    const uint32_t sg = device.subgroupSize();
+    Attention::PipeParamsFA base = scalarFlashAttentionDefaultTile(Dh, nRows, nKv, sg, 64u, false);
+    base.shmemStaging = false;
+    base.stagingF16 = f16Inputs;
+    base.accF16 = false;   // an f16 O measured 4x the error
+
+    if (nRows > 8u && Tq > 8u)
+    {
+        if (f16Inputs)
+        {
+            t = base;
+            t.wgRows = std::min(t.wgRows, std::max(4u, t.rowGroups));
+            t.wgKv = 16u;
+            t = scalarFlashAttentionTile(t, Dh, device);
+            if (t.valid())
+                return t;
+            // A head size whose lane split cannot step 16 keys: the default key tile.
+        }
+        t = base;
+        t.wgRows = std::min(t.wgRows, std::max(4u, t.rowGroups));
+        t = scalarFlashAttentionTile(t, Dh, device);
+        if (t.valid())
+            return t;
+    }
+    return scalarFlashAttentionTile(base, Dh, device);
+}
+
+
+/////////////////////////////////////////////////////////////////////////////////////////
 // Other vendors (Qualcomm, software, unknown): ggml's default branches
 /////////////////////////////////////////////////////////////////////////////////////////
 
@@ -843,9 +895,13 @@ inline Attention::PipeParamsFA otherFlashAttentionTile(uint32_t Dh, uint32_t nRo
 // FA kernel, tile, split count and options: the vendor decides
 /////////////////////////////////////////////////////////////////////////////////////////
 
+// f16Inputs: Q, K and V are all f16 (Apple stages them in f16 then).
 inline Attention::PipeParamsFA selectFlashAttentionTile(uint32_t Dh, uint32_t nRows, uint32_t nKv, uint32_t groupSize,
-                                                        uint32_t Tq, eva::Device device)
+                                                        uint32_t Tq, eva::Device device, bool f16Inputs = false)
 {
+    if (device.vendorID() == eva::VENDOR_ID::APPLE || device.driverID() == eva::DRIVER_ID::MESA_HONEYKRISP)
+        return appleFlashAttentionTile(Dh, nRows, nKv, Tq, f16Inputs, device);
+
     switch (device.vendorID())
     {
     case eva::VENDOR_ID::NVIDIA:
@@ -1175,7 +1231,8 @@ inline void Attention::prepare()
 
     if (useFa)
     {
-        auto tune = [&](uint32_t nRows) { return selectFlashAttentionTile(Dh, nRows, nKv, groupSize_, Tq, device()); };
+        const bool f16Inputs = iDtype == Dtype::Fp16 && kvDtype == Dtype::Fp16;
+        auto tune = [&](uint32_t nRows) { return selectFlashAttentionTile(Dh, nRows, nKv, groupSize_, Tq, device(), f16Inputs); };
 
         // GQA-packed decode (= ggml ggml_vk_flash_attn): one KV group's heads share a
         // tile when the vendor's largest tile (the 512-row probe) holds them.
