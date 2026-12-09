@@ -1,0 +1,309 @@
+/*=============================================================================
+ attention-fa-apple.comp: flash attention register-tiled like
+     linear-tile-apple.comp, for Apple GPUs without coopmat, where the scalar
+     kernel (attention-fa.comp) ran at 0.9 TFLOP/s
+
+     O[t, h, :] = sum_j softmax_j(Q[h, t] . K(h / groupSize, j) * scale) V(h / groupSize, j, :)
+
+     Q [B, Hq, Tq, Dh], K / V [B, Hkv, kvRows, Dh], O token-major [B, Tq, Hq, Dh];
+     each fp32 or fp16 through same-binding vec4 aliases. Every product, the
+     softmax, P and the O accumulators are fp32 whatever the dtypes.
+
+ One workgroup of 128 threads owns 64 query rows of one head: 16 row groups
+ ty of 4 rows, each 8 adjacent lanes tx of one subgroup. It sweeps the keys in
+ blocks of BK = 32:
+   1. S = Q K^T in registers, 4 rows x 4 keys a thread (keys tx + 8 k);
+   2. the online softmax in fp32, log2 domain: a row's block max is a 3-step
+      shuffle among its 8 lanes, then p = exp2(s - m);
+   3. O = O * alpha + P V in registers, 4 rows x Dh / 8 columns a thread
+      (vec4 columns tx and tx + 8): the rows of step 1, so the rescale needs
+      no exchange; key u + 8 k's p of the 4 rows is lane u's component k
+      (subgroupShuffle). The block's P V is summed apart and then added, which
+      took the fp32 error against fp64 from 7.5e-6 to 5.0e-6 (attention-fa:
+      4.0e-6) for 4% of the time.
+ K, V and Q are read from device memory straight into registers (the caches
+ keep a head's K / V across its tiles), so the sweep holds no shared memory
+ and no barrier. On an M3 Pro (KosmicKrisp) the sweep is bound by load
+ instructions: staging K / V (and P) in shared memory, as linear-tile-apple
+ does its operands, ran 1.0-1.7 TFLOP/s against 2.2 this way. With RoPE, Q is
+ turned once into shared memory (Qs[d][row]) and read from there.
+
+ The keys and the mask are attention-fa.comp's: K / V's kvRows rows, or with
+ hasKeyCount the first keyCount; queries and keys align at their ends; the
+ causal mask (binding 7; a null one reads as none) bounds each row to
+ [keyStart(keyPos(t)), keyEnd(t)). The sweep runs from the tile's oldest
+ row's start to its newest row's end; a block inside every row's bounds skips
+ the compares. Keys past the count read the last key, which the compare
+ drops. No ring, no split-K, no GQA packing (host-gated).
+
+ KosmicKrisp (Mesa NIR -> MSL) notes, measured:
+ - the key loop sits under a branch on a shared word (kGate), as in
+   linear-tile-apple.comp;
+ - per-row values are separate variables (macros below): Mesa left loops
+   over local arrays rolled and put the arrays in scratch memory;
+ - the head-dim and key loops stay rolled ([[dont_unroll]]): fully unrolled,
+   an earlier version ran 1.5x slower.
+
+ Requirements (host-gated): Dh 32 or 64; subgroups of 32.
+
+ Dispatch (host): (ceil(Tq / 64), Hq, B), 128 threads
+=============================================================================*/
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common/spec_constants.h"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 3) const uint Dh           = 64;   // head dim: 32 or 64
+layout(constant_id = 13) const uint typeI       = 0;    // Q dtype
+layout(constant_id = 15) const uint hasKeyCount = 0;    // 1: the keys are the first keyCount rows
+layout(constant_id = 16) const uint typeKV      = 0;    // K / V dtype
+layout(constant_id = SPEC_ID_TYPE_O) const uint typeO = 0;
+
+// attention-fa.comp's bindings less its split-K partials (5, 6).
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F32 { vec4 bO_f32[]; };
+layout(set = 0, binding = 0) writeonly buffer O_BUF_F16 { f16vec4 bO_f16[]; };
+layout(set = 0, binding = 1) readonly buffer Q_BUF_F32 { vec4 bQ_f32[]; };
+layout(set = 0, binding = 1) readonly buffer Q_BUF_F16 { f16vec4 bQ_f16[]; };
+layout(set = 0, binding = 2) readonly buffer K_BUF_F32 { vec4 bK_f32[]; };
+layout(set = 0, binding = 2) readonly buffer K_BUF_F16 { f16vec4 bK_f16[]; };
+layout(set = 0, binding = 3) readonly buffer V_BUF_F32 { vec4 bV_f32[]; };
+layout(set = 0, binding = 3) readonly buffer V_BUF_F16 { f16vec4 bV_f16[]; };
+layout(set = 0, binding = 4) uniform UB { uint keyCountValue; };   // hasKeyCount only
+
+layout(push_constant) uniform PushConstants {
+    uint DhPush;     // unused (spec constant)
+    uint Hq;
+    uint groupSize;  // Hq / Hkv
+    uint Tq;
+    uint kvRows;
+    uint gqaRatio;   // unused (0)
+    uint kCount;     // unused (1)
+    float scale;
+    uint gridW;      // Q's RoPE, Grid2D
+};
+
+#define CAUSAL_MASK_BINDING 7
+#include "common/causal_mask.h"
+
+uint keyCount() { return (hasKeyCount != 0u) ? keyCountValue : kvRows; }
+uint keyEnd(uint t) { return uint(max(int(keyCount()) - int(Tq) + int(newTokenEnd(t)), 0)); }
+uint keyPos(uint t) { return uint(max(int(keyCount()) - int(Tq) + int(t), 0)); }
+
+#define ROPE_BINDING_START 8
+#include "common/attention_rope.h"
+
+const uint BQ = 64;                 // query rows a workgroup
+const uint BK = 32;                 // keys a block
+const uint DH4 = Dh / 4u;
+const uint QSTR = BQ / 4u + 1u;     // Qs row pitch in vec4s (a vec4 = 4 rows)
+const bool QS = ropePosType != ROPE_NONE;   // Q turned into shared memory
+const float LOG2E = 1.4426950408889634;
+#define NEG_INF uintBitsToFloat(0xFF800000u)
+
+shared vec4 sQ[QS ? Dh * QSTR : 1u];   // [d][row / 4][row % 4], turned Q (RoPE only)
+shared uint kGate;
+
+vec4 readQ4(uint i) { return (typeI == DTYPE_F32) ? bQ_f32[i] : vec4(bQ_f16[i]); }
+vec4 readK4(uint i) { return (typeKV == DTYPE_F32) ? bK_f32[i] : vec4(bK_f16[i]); }
+vec4 readV4(uint i) { return (typeKV == DTYPE_F32) ? bV_f32[i] : vec4(bV_f16[i]); }
+void writeO4(uint i, vec4 v) { if (typeO == DTYPE_F32) bO_f32[i] = v; else bO_f16[i] = f16vec4(v); }
+
+// The per-row steps, for row r of my 4 (macros: separate variables, no local arrays).
+
+// Scale into the log2 domain; keys j outside [lo, hi) are -inf.
+#define MASK_ROW(r) s##r = mix(vec4(NEG_INF), s##r * sl, \
+    bvec4(uvec4(greaterThanEqual(j, uvec4(lo##r))) & uvec4(lessThan(j, uvec4(hi##r)))));
+
+// The block's row max over the 8 lanes, the rescale alpha, p = exp2(s - m).
+#define SOFTMAX_ROW(r) \
+    { \
+        float mx = max(max(s##r.x, s##r.y), max(s##r.z, s##r.w)); \
+        mx = max(mx, subgroupShuffleXor(mx, 1u)); \
+        mx = max(mx, subgroupShuffleXor(mx, 2u)); \
+        mx = max(mx, subgroupShuffleXor(mx, 4u)); \
+        const float mNew = max(m##r, mx); \
+        const float alpha = exp2(m##r - mNew); \
+        m##r = mNew; \
+        s##r = exp2(s##r - vec4(mNew)); \
+        l##r = l##r * alpha + (s##r.x + s##r.y + s##r.z + s##r.w); \
+        al##r = alpha; \
+    }
+
+// The block's P V (na / nb) over keys kb + k0 + u (u < 8): their p sit in component C of lanes lane0 + u.
+#define PV_GROUP(C, k0) \
+    { \
+        const vec4 pk = vec4(s0.C, s1.C, s2.C, s3.C); \
+        [[dont_unroll]] for (uint u = 0u; u < 8u; ++u) \
+        { \
+            const vec4 pv = subgroupShuffle(pk, lane0 + u); \
+            const uint vRow = kvBase + min(kb + k0 + u, keys - 1u) * DH4; \
+            const vec4 va = readV4(vRow + tx); \
+            na0 = fma(vec4(pv.x), va, na0); \
+            na1 = fma(vec4(pv.y), va, na1); \
+            na2 = fma(vec4(pv.z), va, na2); \
+            na3 = fma(vec4(pv.w), va, na3); \
+            if (DH4 > 8u) \
+            { \
+                const vec4 vb = readV4(vRow + tx + 8u); \
+                nb0 = fma(vec4(pv.x), vb, nb0); \
+                nb1 = fma(vec4(pv.y), vb, nb1); \
+                nb2 = fma(vec4(pv.z), vb, nb2); \
+                nb3 = fma(vec4(pv.w), vb, nb3); \
+            } \
+        } \
+    }
+
+// The row sum over the 8 lanes, normalize, store token-major.
+#define STORE_ROW(r) \
+    { \
+        float sum = l##r; \
+        sum += subgroupShuffleXor(sum, 1u); \
+        sum += subgroupShuffleXor(sum, 2u); \
+        sum += subgroupShuffleXor(sum, 4u); \
+        const float inv = sum > 0.0 ? 1.0 / sum : 0.0; \
+        if (t##r < Tq) \
+        { \
+            const uint o = ((b * Tq + t##r) * Hq + h) * DH4; \
+            writeO4(o + tx, oa##r * inv); \
+            if (DH4 > 8u) \
+                writeO4(o + tx + 8u, ob##r * inv); \
+        } \
+    }
+
+void main()
+{
+    const uint tid = gl_LocalInvocationID.x;
+    const uint tx = tid % 8u;
+    const uint ty = tid / 8u;
+    const uint lane0 = gl_SubgroupInvocationID & ~7u;   // my row group's first lane
+    const uint q0 = gl_WorkGroupID.x * BQ;
+    const uint h = gl_WorkGroupID.y;
+    const uint b = gl_WorkGroupID.z;
+    const uint Hkv = Hq / groupSize;
+    const uint qBase = (b * Hq + h) * Tq * DH4;   // vec4 units
+    const uint kvBase = (b * Hkv + h / groupSize) * kvRows * DH4;
+    const uint lastTok = min(Tq, q0 + BQ) - 1u;
+    const uint keys = keyCount();
+
+    // The tile's sweep: from its oldest row's start (down to a whole block) to its newest row's end.
+    const uint sweepLo = keyStart(keyPos(q0)) & ~(BK - 1u);
+    const uint sweepHi = keyEnd(lastTok);
+    if (tid == 0u)
+        kGate = sweepLo < sweepHi ? 1u : 0u;
+
+    // My rows t0..t3 and their bounds [lo, hi); rows past Tq read and bound as the last row.
+    const uint t0 = q0 + ty * 4u, t1 = t0 + 1u, t2 = t0 + 2u, t3 = t0 + 3u;
+    const uint c0 = min(t0, lastTok), c1 = min(t1, lastTok), c2 = min(t2, lastTok), c3 = min(t3, lastTok);
+    const uint lo0 = keyStart(keyPos(c0)), hi0 = keyEnd(c0);
+    const uint lo1 = keyStart(keyPos(c1)), hi1 = keyEnd(c1);
+    const uint lo2 = keyStart(keyPos(c2)), hi2 = keyEnd(c2);
+    const uint lo3 = keyStart(keyPos(c3)), hi3 = keyEnd(c3);
+    // A block within [allLo, allHi) is inside every row's bounds.
+    const uint allLo = keyStart(keyPos(lastTok));
+    const uint allHi = keyEnd(q0);
+    const float sl = scale * LOG2E;
+
+    // RoPE: Q turned once into shared memory, transposed, unscaled (the scale goes on the sums).
+    if (QS)
+        for (uint e = tid; e < BQ * DH4; e += 128u)
+        {
+            const uint r = e / DH4, d4 = e % DH4;
+            const uint t = min(q0 + r, lastTok);
+            const uint i = qBase + t * DH4;
+            const vec4 q = ropeQ4(readQ4(i + d4), readQ4(i + ropePartner4(d4)), t, d4);
+            [[unroll]] for (uint c = 0u; c < 4u; ++c)
+                sQ[(d4 * 4u + c) * QSTR + r / 4u][r % 4u] = q[c];
+        }
+
+    float m0 = -1e30, m1 = -1e30, m2 = -1e30, m3 = -1e30;
+    float l0 = 0.0, l1 = 0.0, l2 = 0.0, l3 = 0.0;
+    // O: vec4 columns tx (oa) and tx + 8 (ob, Dh 64) of my 4 rows.
+    vec4 oa0 = vec4(0.0), oa1 = vec4(0.0), oa2 = vec4(0.0), oa3 = vec4(0.0);
+    vec4 ob0 = vec4(0.0), ob1 = vec4(0.0), ob2 = vec4(0.0), ob3 = vec4(0.0);
+    barrier();   // kGate, Qs
+
+    if (kGate != 0u)
+    for (uint kb = sweepLo; kb < sweepHi; kb += BK)
+    {
+        // 1. S = Q K^T: rows t0..t3, keys kb + tx + 8 k (component k).
+        vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0), s3 = vec4(0.0);
+        const uint kRow0 = kvBase + min(kb + tx, keys - 1u) * DH4;
+        const uint kRow1 = kvBase + min(kb + tx + 8u, keys - 1u) * DH4;
+        const uint kRow2 = kvBase + min(kb + tx + 16u, keys - 1u) * DH4;
+        const uint kRow3 = kvBase + min(kb + tx + 24u, keys - 1u) * DH4;
+        [[dont_unroll]] for (uint d4 = 0u; d4 < DH4; ++d4)
+        {
+            const vec4 k0 = readK4(kRow0 + d4), k1 = readK4(kRow1 + d4);
+            const vec4 k2 = readK4(kRow2 + d4), k3 = readK4(kRow3 + d4);
+            vec4 q0v = vec4(0.0), q1v = vec4(0.0), q2v = vec4(0.0), q3v = vec4(0.0);
+            if (!QS)
+            {
+                q0v = readQ4(qBase + c0 * DH4 + d4);
+                q1v = readQ4(qBase + c1 * DH4 + d4);
+                q2v = readQ4(qBase + c2 * DH4 + d4);
+                q3v = readQ4(qBase + c3 * DH4 + d4);
+            }
+            [[unroll]] for (uint i = 0u; i < 4u; ++i)
+            {
+                const vec4 qv = QS ? sQ[(d4 * 4u + i) * QSTR + ty] : vec4(q0v[i], q1v[i], q2v[i], q3v[i]);
+                const vec4 kv = vec4(k0[i], k1[i], k2[i], k3[i]);
+                s0 = fma(vec4(qv.x), kv, s0);
+                s1 = fma(vec4(qv.y), kv, s1);
+                s2 = fma(vec4(qv.z), kv, s2);
+                s3 = fma(vec4(qv.w), kv, s3);
+            }
+        }
+
+        // A block inside every row's bounds skips the compares.
+        if (kb >= allLo && kb + BK <= allHi)
+        {
+            s0 *= sl;
+            s1 *= sl;
+            s2 *= sl;
+            s3 *= sl;
+        }
+        else
+        {
+            const uvec4 j = uvec4(kb + tx) + uvec4(0u, 8u, 16u, 24u);
+            MASK_ROW(0)
+            MASK_ROW(1)
+            MASK_ROW(2)
+            MASK_ROW(3)
+        }
+
+        // 2. The online softmax.
+        float al0, al1, al2, al3;
+        SOFTMAX_ROW(0)
+        SOFTMAX_ROW(1)
+        SOFTMAX_ROW(2)
+        SOFTMAX_ROW(3)
+
+        // 3. O = O * alpha + P V, the block's P V summed apart (fewer terms a sum: the fp32 error).
+        vec4 na0 = vec4(0.0), na1 = vec4(0.0), na2 = vec4(0.0), na3 = vec4(0.0);
+        vec4 nb0 = vec4(0.0), nb1 = vec4(0.0), nb2 = vec4(0.0), nb3 = vec4(0.0);
+        PV_GROUP(x, 0u)
+        PV_GROUP(y, 8u)
+        PV_GROUP(z, 16u)
+        PV_GROUP(w, 24u)
+        oa0 = fma(oa0, vec4(al0), na0);
+        oa1 = fma(oa1, vec4(al1), na1);
+        oa2 = fma(oa2, vec4(al2), na2);
+        oa3 = fma(oa3, vec4(al3), na3);
+        ob0 = fma(ob0, vec4(al0), nb0);
+        ob1 = fma(ob1, vec4(al1), nb1);
+        ob2 = fma(ob2, vec4(al2), nb2);
+        ob3 = fma(ob3, vec4(al3), nb3);
+    }
+
+    STORE_ROW(0)
+    STORE_ROW(1)
+    STORE_ROW(2)
+    STORE_ROW(3)
+}

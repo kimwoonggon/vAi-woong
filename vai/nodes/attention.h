@@ -140,6 +140,7 @@ class Attention : public vai::Node
     eva::DescriptorSet descSetNaive;
     eva::DescriptorSet descSetFA;
     eva::DescriptorSet descSetReduce;
+    eva::DescriptorSet descSetApple_;   // attention-fa-apple: the FA bindings less the split-K partials
 
     uint32_t Hkv;   // derived: numKVHeads > 0 ? numKVHeads : numQHeads
     uint32_t groupSize_;   // numQHeads / Hkv: query heads sharing one KV head
@@ -171,6 +172,7 @@ public:
         // Kernel
         bool coopmat = false;   // the coopmat kernel instead of the scalar one (on Intel, attention-fa-cm-intel)
         bool intel = false;     // attention-fa-intel (packs its KV group itself)
+        bool apple = false;     // attention-fa-apple (register-tiled, 64 rows a tile, no split-K)
         // Precision
         bool stagingF16 = false;   // scalar: the shared Q and K / V tiles are f16 (= ggml FLOAT_TYPE)
         bool accF16 = false;       // scalar / intel: f16 O accumulator (intel: setOAccDtype)
@@ -252,6 +254,7 @@ public:
     bool usingFa() const { return useFa; }
     bool usingCm() const { return useFa && pipeParamsFA.coopmat; }
     bool usingIntel() const { return useFa && pipeParamsFA.intel; }
+    bool usingApple() const { return useFa && pipeParamsFA.apple; }
     bool usingXe3() const { return xe3_; }
     const PipeParamsFA& getPipeParamsFA() const { return pipeParamsFA; }
     uint32_t getSplitKCount() const { return splitKCount; }
@@ -870,6 +873,46 @@ inline Attention::PipeParamsFA appleFlashAttentionTile(uint32_t Dh, uint32_t nRo
 }
 
 
+// Apple's register-tiled kernel (attention-fa-apple): a workgroup of 128 threads takes 64 query rows of one
+// head; S = Q K^T and O += P V each run in 4-row register tiles over 32-key blocks, the operands read from
+// device memory into registers and P passed by subgroup shuffles. On an M3 Pro (KosmicKrisp), FP16, Dh 64,
+// 16 heads, 3902 queries: self 3902 keys 70.7 -> 27.7 ms, cross 5496 keys 97.6 -> 39 ms (0.9 -> 2.2
+// TFLOP/s; see attention-fa-apple.comp). It runs where it has everything the scalar tile has: no coopmat,
+// Dh 32 or 64, unpacked prefill (Tq > 8), no ring, and a grid of 32 tiles or more (no split-K). Masks, key
+// counts, GQA and Q's RoPE it reads as attention-fa does. VAI_ATTN_APPLE=0 keeps attention-fa (A/B runs).
+inline bool appleLikeDevice(eva::Device device)
+{
+    return device.vendorID() == eva::VENDOR_ID::APPLE || device.driverID() == eva::DRIVER_ID::MESA_HONEYKRISP;
+}
+
+constexpr uint32_t kAppleTiledRows = 64;   // attention-fa-apple's BQ: query rows a workgroup
+
+inline bool useAppleTiledFlashAttention(uint32_t Dh, uint32_t Tq, uint32_t tiles, bool packed, bool ringKeys,
+                                        eva::Device device)
+{
+    if (!appleLikeDevice(device) || coopmatFlashAttentionTile(Dh, 16u, /*staging*/ false, device).valid())
+        return false;
+    if (const char* env = std::getenv("VAI_ATTN_APPLE"); env && env[0] == '0')
+        return false;
+    // RoPE stages the turned Q tile in shared memory: Dh * 17 vec4s (17 KB at Dh 64).
+    return (Dh == 32u || Dh == 64u) && Tq > 8u && !packed && !ringKeys && tiles >= 32u &&
+           device.subgroupSize() == 32u && Dh * (kAppleTiledRows / 4u + 1u) * 16u + 4u <= device.maxComputeSharedMemorySize();
+}
+
+inline Attention::PipeParamsFA appleTiledFlashAttentionTile()
+{
+    Attention::PipeParamsFA t;
+    t.apple = true;
+    t.wgSize = 128u;
+    t.sgSize = 32u;
+    t.wgRows = kAppleTiledRows;
+    t.wgKv = 32u;
+    t.dhSplit = 1u;
+    t.rowGroups = 1u;
+    return t;
+}
+
+
 /////////////////////////////////////////////////////////////////////////////////////////
 // Other vendors (Qualcomm, software, unknown): ggml's default branches
 /////////////////////////////////////////////////////////////////////////////////////////
@@ -899,7 +942,7 @@ inline Attention::PipeParamsFA otherFlashAttentionTile(uint32_t Dh, uint32_t nRo
 inline Attention::PipeParamsFA selectFlashAttentionTile(uint32_t Dh, uint32_t nRows, uint32_t nKv, uint32_t groupSize,
                                                         uint32_t Tq, eva::Device device, bool f16Inputs = false)
 {
-    if (device.vendorID() == eva::VENDOR_ID::APPLE || device.driverID() == eva::DRIVER_ID::MESA_HONEYKRISP)
+    if (appleLikeDevice(device))
         return appleFlashAttentionTile(Dh, nRows, nKv, Tq, f16Inputs, device);
 
     switch (device.vendorID())
@@ -1245,6 +1288,10 @@ inline void Attention::prepare()
             t = tune(Tq);
         }
         VAI_ASSERT(t.valid() && "Attention: supportsFlashAttention() passed but the vendor tuner returned no tile");
+        // Apple: the register-tiled kernel where it applies (see useAppleTiledFlashAttention).
+        if (!t.intel && useAppleTiledFlashAttention(Dh, Tq, B * CEIL_DIV(Tq, kAppleTiledRows) * config_.numQHeads,
+                                                    packed != 0u, config_.ringKeys, device()))
+            t = appleTiledFlashAttentionTile();
         // A key tile that does not divide the ring would wrap it: kvRingAlign is stale.
         VAI_ASSERT(!config_.ringKeys || kvRows % t.wgKv == 0);
 
@@ -1272,7 +1319,7 @@ inline void Attention::prepare()
         const uint32_t span = causalMask ? ((const CausalMask*)causalMask.map())->span : 0u;
         const uint32_t totalWgs = B * CEIL_DIV(Tq, t.tileTokens) * (config_.numQHeads / t.tileHeads);
         const uint32_t rows = outRows();
-        const uint32_t kSplit = selectFlashAttentionSplitK(totalWgs, nKv, Tq, countedRows, span, Dh, t, device());
+        const uint32_t kSplit = t.apple ? 1u : selectFlashAttentionSplitK(totalWgs, nKv, Tq, countedRows, span, Dh, t, device());
         selectFlashAttentionOptions(t, Dh, Tq, nKv, kSplit, rows, totalWgs, device());
 
         // Spec constants carry the tuning: re-request only when it changes.
@@ -1281,7 +1328,19 @@ inline void Attention::prepare()
             pipeParamsFA = t;
 
             // clang-format off
-            if (t.intel)
+            if (t.apple)
+                pipeFA = pipelinePool().request("attention-fa-apple", {
+                    eva::constant_id<3>(Dh),
+                    eva::constant_id<13>(iDtype),                              // typeI (Q)
+                    eva::constant_id<15>(uint32_t(t.hasKeyCount)),             // hasKeyCount
+                    eva::constant_id<16>(kvDtype),                             // typeKV (K / V)
+                    eva::constant_id<SPEC_ID_ROPE_POS_TYPE>(ropePosType),      // Q's RoPE
+                    eva::constant_id<SPEC_ID_ROPE_SECTION_H>(ropeSection[1]),
+                    eva::constant_id<SPEC_ID_ROPE_SECTION_W>(ropeSection[2]),
+                    eva::constant_id<SPEC_ID_ROPE_TILE_SIZE>(ropeTileSize),
+                    eva::constant_id<SPEC_ID_TYPE_O>(oDtype)
+                }, { .requiredSubgroupSize = t.sgSize });
+            else if (t.intel)
                 pipeFA = pipelinePool().request("attention-fa-intel", {
                     eva::constant_id<0>(t.wgSize),
                     eva::constant_id<1>(t.tileTokens),
@@ -1353,7 +1412,9 @@ inline void Attention::prepare()
                 });
             // clang-format on
 
-            if (!descSetFA)
+            if (t.apple && !descSetApple_)
+                descSetApple_ = gVaiDestSetPool(pipeFA.descSetLayout(0));
+            if (!t.apple && !descSetFA)
                 descSetFA = gVaiDestSetPool(pipeFA.descSetLayout(0));
         }
 
@@ -1605,9 +1666,12 @@ inline void Attention::run(eva::CommandBuffer cmdBuff)
         auto PO  = split ? (*this)["partialO"].buffer()  : O;
         auto PML = split ? (*this)["partialML"].buffer() : O;
 
-        descSetFA.write({ O, Q, K, V, keyCount_, PO, PML, causalMask, freqs, positions });
+        if (p.apple)
+            descSetApple_.write({ O, Q, K, V, keyCount_, causalMask, freqs, positions });
+        else
+            descSetFA.write({ O, Q, K, V, keyCount_, PO, PML, causalMask, freqs, positions });
         cmdBuff.bindPipeline(pipeFA)
-            .bindDescSets({ descSetFA })
+            .bindDescSets({ p.apple ? descSetApple_ : descSetFA })
             .setPushConstants(0, sizeof(faConsts), &faConsts)
             .dispatch(CEIL_DIV(Tq_, p.tileTokens) * splitKCount, config_.numQHeads / p.tileHeads, B)
             .barrier(eva::SYNC_SCOPE::COMPUTE_WRITE / eva::SYNC_SCOPE::COMPUTE_READ);
