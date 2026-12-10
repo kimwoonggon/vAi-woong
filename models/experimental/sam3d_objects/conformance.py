@@ -58,21 +58,27 @@ TEXTURE_MUTATIONS = ["slat-idx-swap", "slat-cfg", "slat-pos", "slat-pool", "slat
 
 def _corrupt_copy(src, dst, delta=0.25):
     """A copy of a case whose golden final shape latent (06) is off by delta in its first value
-    and whose golden occupancy logits (07) are off by 16 x delta in their first value: --verify
-    must fail in either precision. The other dumps stay links to the originals."""
+    and whose golden occupancy logits (07) are all scaled by 1 + delta (rel L2 delta, far past
+    the decoder's 2e-2 tier; one shifted value alone is lost in a rel L2 over 64^3 values):
+    --verify must fail in either precision. The other dumps stay links to the originals."""
     if dst.exists():
         shutil.rmtree(dst)
     dst.mkdir(parents=True)
     for f in src.iterdir():
         (dst / f.name).symlink_to(f.resolve())
-    for name, key, d in (("06_ss_latent.safetensors", "shape", delta),
-                         ("07_ss_decoder.safetensors", "occupancy_logits", 16 * delta)):
+    for name, key, scale_all in (("06_ss_latent.safetensors", "shape", False),
+                                 ("07_ss_decoder.safetensors", "occupancy_logits", True)):
         (dst / name).unlink()
         raw = bytearray((src / name).resolve().read_bytes())
         n = struct.unpack_from("<Q", raw, 0)[0]
         meta = json.loads(raw[8 : 8 + n])[key]
-        at = 8 + n + meta["data_offsets"][0]
-        struct.pack_into("<f", raw, at, struct.unpack_from("<f", raw, at)[0] + d)
+        begin, end = 8 + n + meta["data_offsets"][0], 8 + n + meta["data_offsets"][1]
+        if scale_all:
+            assert meta["dtype"] == "F32"
+            for at in range(begin, end, 4):
+                struct.pack_into("<f", raw, at, struct.unpack_from("<f", raw, at)[0] * (1.0 + delta))
+        else:
+            struct.pack_into("<f", raw, begin, struct.unpack_from("<f", raw, begin)[0] + delta)
         (dst / name).write_bytes(bytes(raw))
 
 
