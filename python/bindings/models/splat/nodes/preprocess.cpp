@@ -1,13 +1,13 @@
 #include "python/bindings/nodes/bind-node.h"
-#include "models/experimental/splat/nodes/preprocess.h"
+#include "vai/nodes/splat-preprocess.h"
 #include <cstdint>
 
 namespace pyvai {
 
 static void bindPreprocess(nb::module_& m)
 {
-    using C = model::experimental::splat::node::Preprocess::Config;
-    bindNode<model::experimental::splat::node::Preprocess>(
+    using C = vai::node::splat::Preprocess::Config;
+    bindNode<vai::node::splat::Preprocess>(
         m,
         "PreprocessNode",
         "Gaussian splat preprocess. Inputs (fp32) means [N, 3], scales [N, 3] (log), quats "

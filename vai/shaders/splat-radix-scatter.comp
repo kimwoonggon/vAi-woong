@@ -10,7 +10,7 @@
 =============================================================================*/
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#include "splat-common.h"
+#include "common/splat.h"
 
 layout(local_size_x = 256) in;
 

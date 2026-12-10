@@ -1,9 +1,9 @@
-#ifndef EXPERIMENTAL_SPLAT_NODES_BINNING_H
-#define EXPERIMENTAL_SPLAT_NODES_BINNING_H
+#ifndef VAI_NODES_SPLAT_BINNING_H
+#define VAI_NODES_SPLAT_BINNING_H
 
-#include "models/experimental/splat/kernels.h"
+#include "vai/nodes/splat-kernels.h"
 
-namespace model::experimental::splat::node {
+namespace vai::node::splat {
 
 /*=============================================================================
   Binning - one (tile << 32 | depth, Gaussian) pair per tile a Gaussian covers
@@ -74,7 +74,7 @@ inline void Binning::prepare()
 
     if (!emitPipe_)
     {
-        emitPipe_ = pipelinePool().request(EXPERIMENTAL_SPLAT_SHADER_OUTPUT_DIR, "emit-keys", {}, {});
+        emitPipe_ = pipelinePool().request(SHADER_OUTPUT_DIR, "splat-emit-keys", {}, {});
         emitDs_ = vai::gVaiDestSetPool(emitPipe_.descSetLayout(0));
     }
     scan_.plan(pipelinePool(), n_);
@@ -110,6 +110,6 @@ inline void Binning::run(eva::CommandBuffer cmd)
     nodeEndBarrier(cmd);
 }
 
-}   // namespace model::experimental::splat::node
+}   // namespace vai::node::splat
 
-#endif   // EXPERIMENTAL_SPLAT_NODES_BINNING_H
+#endif   // VAI_NODES_SPLAT_BINNING_H

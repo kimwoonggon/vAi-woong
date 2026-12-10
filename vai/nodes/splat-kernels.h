@@ -1,5 +1,5 @@
-#ifndef EXPERIMENTAL_SPLAT_KERNELS_H
-#define EXPERIMENTAL_SPLAT_KERNELS_H
+#ifndef VAI_NODES_SPLAT_KERNELS_H
+#define VAI_NODES_SPLAT_KERNELS_H
 
 // What the splat nodes share: the tile size, the 1D dispatch over a grid split
 // across x and y, the barrier between internal passes, and the multi-level
@@ -9,9 +9,9 @@
 #include "vai/nodes/common.h"
 #include <vector>
 
-namespace model::experimental::splat {
+namespace vai::node::splat {
 
-constexpr uint32_t kTile = 16;   // splat-common.h's SPLAT_TILE
+constexpr uint32_t kTile = 16;   // common/splat.h's SPLAT_TILE
 
 inline uint32_t tilesAlong(uint32_t pixels)
 {
@@ -19,7 +19,7 @@ inline uint32_t tilesAlong(uint32_t pixels)
 }
 
 // groups workgroups along one logical axis. Shaders rebuild the index with
-// linearGroup() (splat-common.h); the tail of the last row checks its bound.
+// linearGroup() (shaders/common/splat.h); the tail of the last row checks its bound.
 inline void dispatchLinear(eva::CommandBuffer cmd, eva::Device device, uint32_t groups)
 {
     if (groups == 0)
@@ -74,8 +74,8 @@ public:
         VAI_ASSERT(n > 0);
         if (!blockPipe_)
         {
-            blockPipe_ = pool.request(EXPERIMENTAL_SPLAT_SHADER_OUTPUT_DIR, "scan-block", {}, {});
-            addPipe_ = pool.request(EXPERIMENTAL_SPLAT_SHADER_OUTPUT_DIR, "scan-add", {}, {});
+            blockPipe_ = pool.request(SHADER_OUTPUT_DIR, "splat-scan-block", {}, {});
+            addPipe_ = pool.request(SHADER_OUTPUT_DIR, "splat-scan-add", {}, {});
         }
         sizes_ = { n };
         offsets_.clear();
@@ -141,6 +141,6 @@ public:
     }
 };
 
-}   // namespace model::experimental::splat
+}   // namespace vai::node::splat
 
-#endif   // EXPERIMENTAL_SPLAT_KERNELS_H
+#endif   // VAI_NODES_SPLAT_KERNELS_H

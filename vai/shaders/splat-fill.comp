@@ -1,26 +1,24 @@
 /*=============================================================================
- scan-add.comp: data[dataOff + i] += sums[sumsOff + i / 1024] for i < n.
- The second half of a multi-level exclusive scan (scan-block.comp).
+ fill.comp: data[offset + i] = value for i < n (raw 32-bit words).
  Dispatch: linear groups of 256, ceil(n / 256).
 =============================================================================*/
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#include "splat-common.h"
+#include "common/splat.h"
 
 layout(local_size_x = 256) in;
 
-layout(set = 0, binding = 0) buffer DATA { uint data[]; };
-layout(set = 0, binding = 1) readonly buffer SUMS { uint sums[]; };
+layout(set = 0, binding = 0) writeonly buffer DATA { uint data[]; };
 
 layout(push_constant) uniform PushConstants {
     uint n;
-    uint dataOff;
-    uint sumsOff;
+    uint offset;
+    uint value;
 };
 
 void main()
 {
     uint i = linearGroup() * 256u + gl_LocalInvocationID.x;
     if (i < n)
-        data[dataOff + i] += sums[sumsOff + i / 1024u];
+        data[offset + i] = value;
 }

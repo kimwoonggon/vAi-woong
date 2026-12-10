@@ -1,4 +1,5 @@
 /*=============================================================================
+  Written by   (contributor)
   Model        3D Gaussian splat renderer (compute only)
   Renders      3DGS / TRELLIS-style Gaussians, e.g. SAM 3D Objects' output:
                xyz, log scale, quaternion (w, x, y, z), logit opacity, SH degree 0

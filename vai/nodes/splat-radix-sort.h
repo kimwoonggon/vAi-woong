@@ -1,9 +1,9 @@
-#ifndef EXPERIMENTAL_SPLAT_NODES_RADIX_SORT_H
-#define EXPERIMENTAL_SPLAT_NODES_RADIX_SORT_H
+#ifndef VAI_NODES_SPLAT_RADIX_SORT_H
+#define VAI_NODES_SPLAT_RADIX_SORT_H
 
-#include "models/experimental/splat/kernels.h"
+#include "vai/nodes/splat-kernels.h"
 
-namespace model::experimental::splat::node {
+namespace vai::node::splat {
 
 /*=============================================================================
   RadixSort - stable ascending sort of 64-bit keys with a 32-bit payload
@@ -69,8 +69,8 @@ inline void RadixSort::prepare()
 
     if (!countPipe_)
     {
-        countPipe_ = pipelinePool().request(EXPERIMENTAL_SPLAT_SHADER_OUTPUT_DIR, "radix-count", {}, {});
-        scatterPipe_ = pipelinePool().request(EXPERIMENTAL_SPLAT_SHADER_OUTPUT_DIR, "radix-scatter", {}, {});
+        countPipe_ = pipelinePool().request(SHADER_OUTPUT_DIR, "splat-radix-count", {}, {});
+        scatterPipe_ = pipelinePool().request(SHADER_OUTPUT_DIR, "splat-radix-scatter", {}, {});
     }
     while (countDs_.size() < passes())
     {
@@ -131,6 +131,6 @@ inline void RadixSort::run(eva::CommandBuffer cmd)
     nodeEndBarrier(cmd);
 }
 
-}   // namespace model::experimental::splat::node
+}   // namespace vai::node::splat
 
-#endif   // EXPERIMENTAL_SPLAT_NODES_RADIX_SORT_H
+#endif   // VAI_NODES_SPLAT_RADIX_SORT_H

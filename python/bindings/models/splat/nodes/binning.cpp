@@ -1,13 +1,13 @@
 #include "python/bindings/nodes/bind-node.h"
-#include "models/experimental/splat/nodes/binning.h"
+#include "vai/nodes/splat-binning.h"
 #include <cstdint>
 
 namespace pyvai {
 
 static void bindBinning(nb::module_& m)
 {
-    using C = model::experimental::splat::node::Binning::Config;
-    bindNode<model::experimental::splat::node::Binning>(
+    using C = vai::node::splat::Binning::Config;
+    bindNode<vai::node::splat::Binning>(
         m,
         "BinningNode",
         "Gaussian splat tile binning. Inputs geom, depth, tiles (PreprocessNode's). Outputs "

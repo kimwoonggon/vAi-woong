@@ -1,3 +1,8 @@
+/*=============================================================================
+  Written by   (contributor)
+  Model        3D Gaussian splat renderer: the demo's host side
+=============================================================================*/
+
 #ifndef EXPERIMENTAL_SPLAT_PROCESSING_H
 #define EXPERIMENTAL_SPLAT_PROCESSING_H
 

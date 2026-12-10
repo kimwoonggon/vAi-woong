@@ -10,7 +10,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-#include "splat-common.h"
+#include "common/splat.h"
 
 layout(local_size_x = 256) in;
 

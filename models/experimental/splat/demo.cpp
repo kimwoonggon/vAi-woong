@@ -1,4 +1,5 @@
 /*=============================================================================
+  Written by   (contributor)
   Task         Renders 3D Gaussians (a standard 3DGS PLY, e.g. SAM 3D Objects'
                output) from N orbit cameras to PNGs, or times the renderer.
   Usage        demo-splat --ply <file.ply> [--views 8] [--size 512] [--out dir]

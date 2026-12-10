@@ -1,13 +1,13 @@
 #include "python/bindings/nodes/bind-node.h"
-#include "models/experimental/splat/nodes/radix-sort.h"
+#include "vai/nodes/splat-radix-sort.h"
 #include <cstdint>
 
 namespace pyvai {
 
 static void bindRadixSort(nb::module_& m)
 {
-    using C = model::experimental::splat::node::RadixSort::Config;
-    bindNode<model::experimental::splat::node::RadixSort>(
+    using C = vai::node::splat::RadixSort::Config;
+    bindNode<vai::node::splat::RadixSort>(
         m,
         "RadixSortNode",
         "Stable ascending LSD radix sort of 64-bit keys with a uint32 payload. Inputs keys "

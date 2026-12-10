@@ -1,13 +1,13 @@
 #include "python/bindings/nodes/bind-node.h"
-#include "models/experimental/splat/nodes/rasterize.h"
+#include "vai/nodes/splat-rasterize.h"
 #include <cstdint>
 
 namespace pyvai {
 
 static void bindRasterize(nb::module_& m)
 {
-    using C = model::experimental::splat::node::Rasterize::Config;
-    bindNode<model::experimental::splat::node::Rasterize>(
+    using C = vai::node::splat::Rasterize::Config;
+    bindNode<vai::node::splat::Rasterize>(
         m,
         "RasterizeNode",
         "Gaussian splat per-tile front-to-back blending. Inputs keys [C, 2] and values [C] "

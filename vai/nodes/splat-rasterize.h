@@ -1,9 +1,9 @@
-#ifndef EXPERIMENTAL_SPLAT_NODES_RASTERIZE_H
-#define EXPERIMENTAL_SPLAT_NODES_RASTERIZE_H
+#ifndef VAI_NODES_SPLAT_RASTERIZE_H
+#define VAI_NODES_SPLAT_RASTERIZE_H
 
-#include "models/experimental/splat/kernels.h"
+#include "vai/nodes/splat-kernels.h"
 
-namespace model::experimental::splat::node {
+namespace vai::node::splat {
 
 /*=============================================================================
   Rasterize - per-tile front-to-back alpha blending of tile-sorted Gaussians
@@ -68,9 +68,9 @@ inline void Rasterize::prepare()
 
     if (!fillPipe_)
     {
-        fillPipe_ = pipelinePool().request(EXPERIMENTAL_SPLAT_SHADER_OUTPUT_DIR, "fill", {}, {});
-        rangesPipe_ = pipelinePool().request(EXPERIMENTAL_SPLAT_SHADER_OUTPUT_DIR, "tile-ranges", {}, {});
-        blendPipe_ = pipelinePool().request(EXPERIMENTAL_SPLAT_SHADER_OUTPUT_DIR, "rasterize", {}, {});
+        fillPipe_ = pipelinePool().request(SHADER_OUTPUT_DIR, "splat-fill", {}, {});
+        rangesPipe_ = pipelinePool().request(SHADER_OUTPUT_DIR, "splat-tile-ranges", {}, {});
+        blendPipe_ = pipelinePool().request(SHADER_OUTPUT_DIR, "splat-rasterize", {}, {});
         fillDs_ = vai::gVaiDestSetPool(fillPipe_.descSetLayout(0));
         rangesDs_ = vai::gVaiDestSetPool(rangesPipe_.descSetLayout(0));
         blendDs_ = vai::gVaiDestSetPool(blendPipe_.descSetLayout(0));
@@ -116,6 +116,6 @@ inline void Rasterize::run(eva::CommandBuffer cmd)
     nodeEndBarrier(cmd);
 }
 
-}   // namespace model::experimental::splat::node
+}   // namespace vai::node::splat
 
-#endif   // EXPERIMENTAL_SPLAT_NODES_RASTERIZE_H
+#endif   // VAI_NODES_SPLAT_RASTERIZE_H

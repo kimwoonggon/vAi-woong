@@ -1,11 +1,16 @@
 #ifndef EXPERIMENTAL_SPLAT_GROUPS_RENDERER_H
 #define EXPERIMENTAL_SPLAT_GROUPS_RENDERER_H
 
-#include "models/experimental/splat/nodes/preprocess.h"
-#include "models/experimental/splat/nodes/binning.h"
-#include "models/experimental/splat/nodes/radix-sort.h"
-#include "models/experimental/splat/nodes/rasterize.h"
+#include "vai/nodes/splat-preprocess.h"
+#include "vai/nodes/splat-binning.h"
+#include "vai/nodes/splat-radix-sort.h"
+#include "vai/nodes/splat-rasterize.h"
 #include <bit>
+
+namespace model::experimental::splat {
+namespace node = vai::node::splat;   // the renderer's kernels: vAi common nodes
+using vai::node::splat::tilesAlong;
+}
 
 namespace model::experimental::splat::group {
 

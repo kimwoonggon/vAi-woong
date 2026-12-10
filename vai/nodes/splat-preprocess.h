@@ -1,9 +1,9 @@
-#ifndef EXPERIMENTAL_SPLAT_NODES_PREPROCESS_H
-#define EXPERIMENTAL_SPLAT_NODES_PREPROCESS_H
+#ifndef VAI_NODES_SPLAT_PREPROCESS_H
+#define VAI_NODES_SPLAT_PREPROCESS_H
 
-#include "models/experimental/splat/kernels.h"
+#include "vai/nodes/splat-kernels.h"
 
-namespace model::experimental::splat::node {
+namespace vai::node::splat {
 
 /*=============================================================================
   Preprocess - activate, project and cull 3D Gaussians for one pinhole camera
@@ -85,8 +85,7 @@ inline void Preprocess::prepare()
     if (!pipe_)
     {
         pipe_ = pipelinePool().request(
-            EXPERIMENTAL_SPLAT_SHADER_OUTPUT_DIR,
-            "preprocess",
+            "splat-preprocess",
             { eva::constant_id<0>(uint32_t(config_.shColors)) },
             {});
         ds_ = vai::gVaiDestSetPool(pipe_.descSetLayout(0));
@@ -130,6 +129,6 @@ inline void Preprocess::run(eva::CommandBuffer cmd)
     nodeEndBarrier(cmd);
 }
 
-}   // namespace model::experimental::splat::node
+}   // namespace vai::node::splat
 
-#endif   // EXPERIMENTAL_SPLAT_NODES_PREPROCESS_H
+#endif   // VAI_NODES_SPLAT_PREPROCESS_H
