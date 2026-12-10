@@ -70,6 +70,7 @@ nav:
       - π0: en/04-models/pi0.md
       - ACT: en/04-models/act.md
       - Whisper: en/04-models/whisper.md
+      - SAM 3D Objects: en/04-models/sam3d-objects.md
   - Built-in nodes: en/06-nodes.md
   - Contributing:
       - en/contributing/README.md               # Contribution workflow and automated checks
@@ -164,6 +165,7 @@ plugins:
                 - LFM2.5-VL: ko/04-models/lfm2vl.md
                 - π0: ko/04-models/pi0.md
                 - ACT: ko/04-models/act.md
+                - SAM 3D Objects: ko/04-models/sam3d-objects.md
             - 제공 노드들: ko/06-nodes.md
             - 기여하기:
                 - ko/contributing/README.md
