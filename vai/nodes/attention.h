@@ -918,6 +918,15 @@ inline Attention::PipeParamsFA appleTiledFlashAttentionTile()
 /////////////////////////////////////////////////////////////////////////////////////////
 
 // cm as reported, then ggml's default scalar branches with fp32 staging.
+// Samsung Xclipse (RDNA-based; reports PCI vendor 0x144D, not the Khronos 0x1D6E): the scalar kernel's
+// subgroupShuffleXor reductions come out wrong and change run to run (attncheck FP16 max err 1.2-2.1 at
+// sg 32 or 64, with or without full subgroups) and run 16x slower than its shared-memory reductions,
+// which are exact (max err 1.9e-3, the fp16 floor) - measured on Samsung Xclipse.
+inline bool scalarFlashAttentionWithoutSubgroups(eva::Device device)
+{
+    return device.vendorID() == 0x144Du || device.vendorID() == eva::VENDOR_ID::SAMSUNG;
+}
+
 inline Attention::PipeParamsFA otherFlashAttentionTile(uint32_t Dh, uint32_t nRows, uint32_t nKv, eva::Device device)
 {
     Attention::PipeParamsFA t = coopmatFlashAttentionTile(Dh, nRows, /*staging*/ false, device);
@@ -925,7 +934,7 @@ inline Attention::PipeParamsFA otherFlashAttentionTile(uint32_t Dh, uint32_t nRo
         return t;
 
     const uint32_t sg = device.subgroupSize();
-    t = scalarFlashAttentionDefaultTile(Dh, nRows, nKv, sg, 64u, false);
+    t = scalarFlashAttentionDefaultTile(Dh, nRows, nKv, sg, 64u, scalarFlashAttentionWithoutSubgroups(device));
     t.shmemStaging = false;
     t.stagingF16 = false;   // shaderFloat16 unknown: fp32 staging
     t.accF16 = false;
