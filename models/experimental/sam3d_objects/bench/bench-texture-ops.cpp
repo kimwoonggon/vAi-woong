@@ -5,8 +5,8 @@
   FP32 and FP16, synthetic values; GPU time per op, wall clock with sync.
   Usage: bench-sam3d-texture-ops [case dir]
 =============================================================================*/
-#include "../texture.h"
-#include "../verify.h"
+#include "models/experimental/sam3d_objects/texture.h"
+#include "models/experimental/sam3d_objects/verify.h"
 #include "vai/nodes/attention.h"
 #include <chrono>
 #include <cstdio>

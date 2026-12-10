@@ -26,11 +26,9 @@
                    to max |ref| per case (VAI_LINEAR_APPLE=0 for the mul_mm port's)
                bench-sam3d-objects linsweep [--fp32] [--repeats N]
                    Linear wall time over M = 9 .. 4096 at the flow's K / N and others
-               bench-sam3d-objects device
-                   what the Vulkan device reports (vendor, subgroup, coopmat, shared memory)
 =============================================================================*/
 
-#include "../sam3d.h"
+#include "models/experimental/sam3d_objects/sam3d.h"
 #include "vai/nodes/attention.h"
 #include "vai/nodes/linear.h"
 #include "vai/nodes/sparse-conv3d.h"
@@ -66,7 +64,7 @@ Args parse(int argc, char** argv)
                 throw std::invalid_argument(s + " needs a value");
             return argv[++i];
         };
-        if (s == "flow" || s == "micro" || s == "device" || s == "attncheck" || s == "attnbench" || s == "lincheck" || s == "linsweep")
+        if (s == "flow" || s == "micro" || s == "attncheck" || s == "attnbench" || s == "lincheck" || s == "linsweep")
             a.mode = s;
         else if (s == "--fp32")
             a.fp32 = true;
@@ -565,26 +563,6 @@ int runLinSweep(const Args& a)
     return 0;
 }
 
-int runDevice()
-{
-    eva::Device d = vai::getVaiDevice();
-    printf("vendor 0x%x device 0x%x driver %d\n", d.vendorID(), d.deviceID(), int(d.driverID()));
-    printf("subgroup %u (min %u max %u), arithmetic %d, extended types %d\n", d.subgroupSize(), d.minSubgroupSize(),
-           d.maxSubgroupSize(), d.supportsSubgroupArithmetic(), d.supportsSubgroupExtendedTypes());
-    printf("cooperative matrix %d (%zu shapes)\n", d.supportsCooperativeMatrix(), d.cooperativeMatrixProperties().size());
-    printf("compute blocks %u, shared memory %u B, timestamps %d\n", d.computeBlockCount(),
-           d.maxComputeSharedMemorySize(), d.supportsTimestampQueries());
-    const vai::node::Linear::PipeParamsTile t = vai::node::ggmlMulmmWarptile(4096, 1024, d);
-    printf("linear tile for 4096x1024: wgSize %u sgSize %u wgM %u wgN %u wgK %u sgM %u sgN %u tM %u tN %u tK %u\n",
-           t.wgSize, t.sgSize, t.wgM, t.wgN, t.wgK, t.sgM, t.sgN, t.tM, t.tN, t.tK);
-    const vai::node::Attention::PipeParamsFA f = vai::node::selectFlashAttentionTile(64, 4096, 7528, 1, 4096, d);
-    printf("FA tile Dh 64: wgSize %u sgSize %u wgRows %u wgKv %u dhSplit %u rowGroups %u coopmat %d stagingF16 %d "
-           "accF16 %d shmemStaging %d\n",
-           f.wgSize, f.sgSize, f.wgRows, f.wgKv, f.dhSplit, f.rowGroups, f.coopmat, f.stagingF16, f.accF16,
-           f.shmemStaging);
-    return 0;
-}
-
 }   // namespace
 
 int main(int argc, char** argv)
@@ -592,8 +570,6 @@ int main(int argc, char** argv)
     try
     {
         const Args a = parse(argc, argv);
-        if (a.mode == "device")
-            return runDevice();
         if (a.mode == "attncheck")
             return runAttnCheck(a);
         if (a.mode == "micro")
