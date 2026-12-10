@@ -177,9 +177,22 @@ public:
 
     void load(const vai::Checkpoint& ckpt, const meta::Faults& faults = {})
     {
+        loadCondition(ckpt, faults);
+        loadFlowAndDecoder(ckpt, faults);
+    }
+
+    // The two halves of load(): with releaseCondition() between them, the condition's
+    // weights and activations are gone before the flow's weights arrive (a phone's peak).
+    void loadCondition(const vai::Checkpoint& ckpt, const meta::Faults& faults = {})
+    {
         const meta::Loader ld(ckpt, weightDtype, dtype, faults);
         condConst_ = meta::loadCond(*cond_, cfg, ld);
         meta::loadKv(*kv_, cfg, ld);
+    }
+
+    void loadFlowAndDecoder(const vai::Checkpoint& ckpt, const meta::Faults& faults = {})
+    {
+        const meta::Loader ld(ckpt, weightDtype, dtype, faults);
         meta::loadFlow(*flow_, cfg, ld);
         meta::shareFlow(*flowUncond_, *flow_, cfg, ld);
         meta::loadDecoder(*decoder_, cfg, ld);
@@ -233,6 +246,38 @@ public:
     }
 
     const vai::Tensor& conditionTokens() const { return condTokens_; }
+
+    // Frees the condition embedder and the KV projection (weights and activations) once
+    // the condition's K / V are cached; the flow needs only those. setCondition and
+    // setConditionTokens are unavailable after. Keeps a phone's peak memory down.
+    void releaseCondition()
+    {
+        dinoPrenorm_ = {};
+        releaseNet(cond_);
+        releaseNet(kv_);
+    }
+
+    // Frees the flow (both nets and the cached K / V) after sampling; decode needs only
+    // the decoder.
+    void releaseFlow()
+    {
+        kvTensors_.clear();
+        condTokens_ = {};
+        releaseNet(flowUncond_);
+        releaseNet(flow_);
+    }
+
+    // Destroys a net and frees its pool's idle buffers: tensors the net output keep its
+    // pool alive (and with it every buffer the net returned to it, weights included).
+    template <typename Net>
+    static void releaseNet(std::unique_ptr<Net>& net)
+    {
+        if (!net)
+            return;
+        std::shared_ptr<vai::BufferPool> pool = net->bufferPool().shared_from_this();
+        net.reset();
+        pool->trim();
+    }
 
     // One velocity of every latent at time t (in [0, 1]); cond false: the zero condition.
     Latents velocity(const Latents& x, double t, bool cond, double d = 0.0)

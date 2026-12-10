@@ -211,7 +211,7 @@ int main(int argc, char** argv)
         {   // geometry: its nets are released before the texture stage builds its own
             auto t1 = std::chrono::steady_clock::now();
             Geometry g(cfg, dt, dt);
-            g.load(vai::Checkpoint(a.ckpt));
+            g.loadCondition(vai::Checkpoint(a.ckpt));
             tLoad += msSince(t1) / 1000.0;
 
             say("stage condition");
@@ -219,7 +219,11 @@ int main(int argc, char** argv)
             g.setCondition(in);
             dinoHost = toFloats(g.dinoPrenorm());
             dinoShape = g.dinoPrenorm().shape();
+            g.releaseCondition();
             lap("condition", t1);
+            t1 = std::chrono::steady_clock::now();
+            g.loadFlowAndDecoder(vai::Checkpoint(a.ckpt));   // after the condition's nets are gone
+            tLoad += msSince(t1) / 1000.0;
 
             Latents noise;
             if (a.caseNoise)
@@ -242,6 +246,7 @@ int main(int argc, char** argv)
             };
             t1 = std::chrono::steady_clock::now();
             const Latents x = g.sample(noise, a.ssSteps, a.shortcut);
+            g.releaseFlow();
             s = g.decode(x, in);
             lap("shape", t1);
             if (cmp)
