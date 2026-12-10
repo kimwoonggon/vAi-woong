@@ -58,6 +58,7 @@ nav:
       - Tensor: en/03-usage/tensor.md
       - Execution pipeline summary: en/03-usage/execution-pipeline.md
       - Profiling: en/03-usage/profiling.md
+      - Android GPUs (Samsung Xclipse): en/03-usage/android-gpus.md
   - Supported models:
       - en/04-models/README.md
       - YOLOX: en/04-models/yolox.md
@@ -152,6 +153,7 @@ plugins:
                 - 텐서(Tensor): ko/03-usage/tensor.md
                 - 실행 파이프라인 요약: ko/03-usage/execution-pipeline.md
                 - 프로파일링: ko/03-usage/profiling.md
+                - 안드로이드 GPU (삼성 Xclipse): ko/03-usage/android-gpus.md
             - 제공 모델:
                 - ko/04-models/README.md
                 - YOLOX: ko/04-models/yolox.md
