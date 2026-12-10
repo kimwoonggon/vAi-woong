@@ -1,6 +1,7 @@
 #ifndef VAI_ENGINE_PIPELINE_POOL_H
 #define VAI_ENGINE_PIPELINE_POOL_H
 
+#include "spirv-rte.h"
 #include "tensor.h"
 #include <string>
 #include <unordered_map>
@@ -94,8 +95,8 @@ inline eva::ComputePipeline PipelinePool::request(
     auto it = pool_.find(key);
     if (it == pool_.end())
     {
-        eva::SpvBlob spv = eva::SpvBlob::readFrom(
-            (shaderDir + "/" + shaderName + ".comp.spv").c_str());
+        eva::SpvBlob spv = roundFp16ToNearest(eva::SpvBlob::readFrom(
+            (shaderDir + "/" + shaderName + ".comp.spv").c_str()), device_);
         eva::ComputePipeline pipe = device_.createComputePipeline({
             .csStage = {spv, eva::SpecializationConstant(key.spec)},
             .requiredSubgroupSize = cfg.requiredSubgroupSize,
