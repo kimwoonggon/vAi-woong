@@ -18,6 +18,8 @@
                                  [--ss-steps N] [--ss-shortcut] [--slat-steps N]
                                  [--seed S] [--case-noise] [--slat-noise FILE]
                                  [--compare FILE [--compare-voxels]]
+                                 [--fast shape|texture|all [--fast-threshold X]
+                                  [--fast-max-skips N]]
 
                --input holds 02_ss_input.safetensors (the SS input: image, mask,
                pointmaps, crop and full; the SLAT input's images are the same).
@@ -32,6 +34,9 @@
                pose.*, slat_feats, gs.*) of the same input and noise, compared
                stage by stage (rel L2 / IoU), for checking the step options;
                --compare-voxels runs the texture on the dump's voxels.
+               --fast: some flow steps reuse the network's output (fast.h, after
+               Fast-SAM3D); the summed relative change X (0.5) forces a computed
+               step, at most N (1) skipped in a row. Off: the plain flows.
                Writes OUT/object.ply and OUT/result.json.
 =============================================================================*/
 
@@ -59,6 +64,9 @@ struct Args
     bool fp32 = false, shortcut = false, caseNoise = false, compareVoxels = false;
     uint32_t ssSteps = 25, slatSteps = 25, seed = 42;
     std::string slatNoise, compare;
+    std::string fast;                 // "", "shape", "texture" or "all"
+    double fastThreshold = 0.5;
+    uint32_t fastMaxSkips = 1;
 };
 
 Args parse(int argc, char** argv)
@@ -84,10 +92,15 @@ Args parse(int argc, char** argv)
         else if (s == "--slat-noise") a.slatNoise = next();
         else if (s == "--compare") a.compare = next();
         else if (s == "--compare-voxels") a.compareVoxels = true;
+        else if (s == "--fast") a.fast = next();
+        else if (s == "--fast-threshold") a.fastThreshold = std::stod(next());
+        else if (s == "--fast-max-skips") a.fastMaxSkips = uint32_t(std::stoul(next()));
         else throw std::invalid_argument("unknown argument " + s);
     }
     if (a.input.empty() || a.out.empty())
         throw std::invalid_argument("--input DIR and --out DIR are required");
+    if (!a.fast.empty() && a.fast != "shape" && a.fast != "texture" && a.fast != "all")
+        throw std::invalid_argument("--fast takes shape, texture or all");
     if (a.ssSteps == 0 || a.slatSteps == 0)
         throw std::invalid_argument("--ss-steps and --slat-steps must be >= 1");
     return a;
@@ -207,6 +220,7 @@ int main(int argc, char** argv)
         std::vector<float> dinoHost;
         std::vector<uint32_t> dinoShape;
         Structure s;
+        uint32_t shapeSkipped = 0, textureSkipped = 0;   // --fast: steps not evaluated
         double tLoad = 0;
         {   // geometry: its nets are released before the texture stage builds its own
             auto t1 = std::chrono::steady_clock::now();
@@ -245,7 +259,9 @@ int main(int argc, char** argv)
                 say("shape " + std::to_string(i + 1) + "/" + std::to_string(a.ssSteps));
             };
             t1 = std::chrono::steady_clock::now();
+            g.fast = { .on = a.fast == "shape" || a.fast == "all", .threshold = a.fastThreshold, .maxSkips = a.fastMaxSkips };
             const Latents x = g.sample(noise, a.ssSteps, a.shortcut);
+            shapeSkipped = g.fastSkipped;
             g.releaseFlow();
             s = g.decode(x, in);
             lap("shape", t1);
@@ -290,7 +306,9 @@ int main(int argc, char** argv)
         tx.onStep = [&](uint32_t i, double, const std::vector<float>&) {
             say("texture " + std::to_string(i + 1) + "/" + std::to_string(a.slatSteps));
         };
+        tx.fast = { .on = a.fast == "texture" || a.fast == "all", .threshold = a.fastThreshold, .maxSkips = a.fastMaxSkips };
         const std::vector<float> latent = denormalizeSlat(tx.sample(noise, a.slatSteps));
+        textureSkipped = tx.fastSkipped;
         lap("texture", t1);
 
         say("stage gaussians");
@@ -320,7 +338,11 @@ int main(int argc, char** argv)
         std::ostringstream j;
         j << "{\"ply\": \"" << ply << "\", \"gaussians\": " << gs.size() << ", \"voxels\": " << s.coords.size()
           << ", \"ss_steps\": " << a.ssSteps << ", \"ss_shortcut\": " << (a.shortcut ? "true" : "false")
-          << ", \"slat_steps\": " << a.slatSteps << ", \"seed\": " << a.seed << ", \"seconds\": {";
+          << ", \"slat_steps\": " << a.slatSteps << ", \"seed\": " << a.seed;
+        if (!a.fast.empty())
+            j << ", \"fast\": {\"mode\": \"" << a.fast << "\", \"threshold\": " << a.fastThreshold << ", \"max_skips\": "
+              << a.fastMaxSkips << ", \"shape_skipped\": " << shapeSkipped << ", \"texture_skipped\": " << textureSkipped << "}";
+        j << ", \"seconds\": {";
         for (size_t i = 0; i < secs.size(); ++i)
             j << (i ? ", " : "") << "\"" << secs[i].first << "\": " << jnum(secs[i].second);
         j << "}, \"total_seconds\": " << jnum(msSince(t0) / 1000.0) << ", \"pose\": {\"translation\": [";

@@ -75,6 +75,9 @@ public:
     TextureStages stages;
     TextureTimings timings;
     std::function<void(uint32_t, double, const std::vector<float>&)> onStep;
+    // Opt-in step reuse (fast.h); fastSkipped: the steps the last sample() did not evaluate.
+    FastConfig fast;
+    uint32_t fastSkipped = 0;
 
 private:
     vai::NeuralNetConfig netCfg_;
@@ -230,13 +233,24 @@ public:
         auto t0 = std::chrono::steady_clock::now();
         const uint32_t n = steps ? steps : cfg.steps;
         const std::vector<double> ts = timeSchedule(n, cfg.rescaleT);
+        StepCache cache(fast);
         for (uint32_t i = 0; i < n; ++i)
         {
-            const std::vector<float> v = guidedVelocity(x, ts[i]);
-            eulerStep(x, v, ts[i + 1] - ts[i]);
+            const double dt = ts[i + 1] - ts[i];
+            std::vector<float> v;
+            if (cache.maySkip(i, n, ts[i], dt, usesCfg(ts[i])))
+                v = cache.extrapolate(ts[i]);
+            else
+            {
+                v = guidedVelocity(x, ts[i]);
+                if (fast.on)
+                    cache.computed(ts[i], v, usesCfg(ts[i]));
+            }
+            eulerStep(x, v, dt);
             if (onStep)
                 onStep(i, ts[i], x);
         }
+        fastSkipped = cache.skipped();
         timings.sample = msSince(t0);
         return x;
     }

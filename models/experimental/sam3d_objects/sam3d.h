@@ -23,6 +23,7 @@
 #ifndef EXPERIMENTAL_SAM3D_OBJECTS_SAM3D_H
 #define EXPERIMENTAL_SAM3D_OBJECTS_SAM3D_H
 
+#include "fast.h"
 #include "meta-weights.h"
 #include "net.h"
 #include "processing.h"
@@ -126,6 +127,9 @@ public:
     Timings timings;
     // Called after every Euler step with (step, t, x after the step).
     std::function<void(uint32_t, double, const Latents&)> onStep;
+    // Opt-in step reuse (fast.h); fastSkipped: the steps the last sample() did not evaluate.
+    FastConfig fast;
+    uint32_t fastSkipped = 0;
 
 private:
     vai::NeuralNetConfig netCfg_;
@@ -361,12 +365,48 @@ public:
         const uint32_t n = steps ? steps : cfg.steps;
         const std::vector<double> ts = timeSchedule(n, rescale());
         const double d = shortcut ? 1.0 / n : 0.0;
+        StepCache cache(fast);
+        const size_t nShape = x.shape.size();
+        auto pack = [&](const Latents& v) {
+            std::vector<float> f(v.shape);
+            for (uint32_t k = 0; k < 4; ++k)
+                f.insert(f.end(), v.pose(k)->begin(), v.pose(k)->end());
+            return f;
+        };
         for (uint32_t i = 0; i < n; ++i)
         {
-            step(x, i, ts, d);
+            if (!fast.on)
+                step(x, i, ts, d);
+            else
+            {
+                const double t = ts[i], dt = ts[i + 1] - ts[i];
+                const bool cfgNow = d <= 0.0 && cfgStrength() > 0 && t * cfg.timeScale <= cfg.cfgIntervalHi;
+                Latents v;
+                if (cache.maySkip(i, n, t, dt, cfgNow))
+                {
+                    // The shape tokens on the line, the layout (pose) tokens blended (Eq. 2, 4).
+                    const std::vector<float> f = cache.extrapolate(t, nShape, SIZE_MAX);
+                    v.shape.assign(f.begin(), f.begin() + long(nShape));
+                    size_t o = nShape;
+                    for (uint32_t k = 0; k < 4; ++k)
+                    {
+                        v.pose(k)->assign(f.begin() + long(o), f.begin() + long(o + x.pose(k)->size()));
+                        o += x.pose(k)->size();
+                    }
+                }
+                else
+                {
+                    v = guidedVelocity(x, t, d);
+                    cache.computed(t, pack(v), cfgNow);
+                }
+                eulerStep(x.shape, v.shape, dt);
+                for (uint32_t k = 0; k < 4; ++k)
+                    eulerStep(*x.pose(k), *v.pose(k), dt);
+            }
             if (onStep)
                 onStep(i, ts[i], x);
         }
+        fastSkipped = cache.skipped();
         timings.sample = msSince(t0);
         return x;
     }
