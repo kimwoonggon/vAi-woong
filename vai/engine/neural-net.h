@@ -281,6 +281,17 @@ struct NeuralNetConfig
     // Fallback dtype for layer outputs. A layer's input dtype is whatever its
     // producer wrote; Dtype::None is not allowed.
     Dtype oDefaultDtype = Dtype::Fp16;
+
+    // Nodes per queue submission: a forward is recorded into several command
+    // buffers of at most this many nodes, submitted one after another (the
+    // queue keeps their order; the nodes' barriers reach across them).
+    // 0 = the device's default: one command buffer, except on Samsung Xclipse,
+    // whose driver corrupts whole output tiles once one submission has run for
+    // about 1.5 s (a chain of Linear layers in one command buffer goes wrong past
+    // ~160 layers at ~1.5 s, and is exact in submissions of ~0.9 s). Overridden by
+    // VAI_NODES_PER_SUBMIT. Ignored while the profiler records (its queries
+    // live in one command buffer).
+    uint32_t nodesPerSubmit = 0;
 };
 
 
@@ -293,6 +304,9 @@ class NeuralNet
     thread_local inline static NeuralNet* currentNet_ = nullptr;
     eva::Device device_;
     eva::CommandBuffer cmdBuffer_;
+    // The forward's later command buffers when it is split (nodesPerSubmit); recorded ones in use.
+    std::vector<eva::CommandBuffer> moreCmdBuffers_;
+    size_t moreCmdBuffersUsed_ = 0;
 
     std::array<eva::CommandBuffer, detail::kInputUploadRing> uploadCmds_;
     std::map<uint64_t, std::vector<PooledBuffer>> pendingStaging_;
@@ -365,6 +379,7 @@ public:
     void prepareInputs();
 
     void recordCommands(const TensorRefDict& outputs);
+    uint32_t nodesPerSubmit() const;
 
     void uploadModelParams();
 
@@ -435,7 +450,15 @@ public:
             needToRerecordCommands_ = false;
         }
 
-        device_.queue() << cmdBuffer_ / timeline_(++submitCount_);
+        if (moreCmdBuffersUsed_ == 0)
+            device_.queue() << cmdBuffer_ / timeline_(++submitCount_);
+        else
+        {   // separate submissions, in order; the last signals the timeline
+            device_.queue().submit(cmdBuffer_);
+            for (size_t i = 0; i + 1 < moreCmdBuffersUsed_; ++i)
+                device_.queue().submit(moreCmdBuffers_[i]);
+            device_.queue() << moreCmdBuffers_[moreCmdBuffersUsed_ - 1] / timeline_(++submitCount_);
+        }
 
         for (auto& [name, node] : outputs_)
             if (node.reached_)

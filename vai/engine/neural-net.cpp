@@ -2,6 +2,7 @@
 #include "graph-controller.h"
 #include "node-profiler.h"
 #include <stdexcept>
+#include <cstdlib>
 #include <queue>
 #include <optional>
 #include <unordered_set>
@@ -427,6 +428,12 @@ void NeuralNet::recordCommands(const TensorRefDict& outputs)
     cmdBuffer_.begin(eva::COMMAND_BUFFER_USAGE::SIMULTANEOUS_USE);
     profiler_->beginRecord(cmdBuffer_);
 
+    // Split into several submissions (nodesPerSubmit); never while profiling.
+    const uint32_t perSubmit = profiler_->enabled() ? 0u : nodesPerSubmit();
+    eva::CommandBuffer cb = cmdBuffer_;
+    uint32_t inThisCb = 0;
+    moreCmdBuffersUsed_ = 0;
+
     for (size_t nodeIdx = 0; nodeIdx < sortedNodes_.size(); ++nodeIdx)
     {
         if (!controller_->hasNeedsFed(nodeIdx))
@@ -499,13 +506,25 @@ void NeuralNet::recordCommands(const TensorRefDict& outputs)
         }
 
         
-        if (profileTarget)
-            profiler_->beginNode(cmdBuffer_, node);
+        if (perSubmit && inThisCb == perSubmit)
+        {
+            cb.end();
+            if (moreCmdBuffersUsed_ == moreCmdBuffers_.size())
+                moreCmdBuffers_.push_back(device_.newCommandBuffer(
+                    eva::queue_compute, eva::COMMAND_POOL_CREATE::RESET_COMMAND_BUFFER));
+            cb = moreCmdBuffers_[moreCmdBuffersUsed_++];
+            cb.begin(eva::COMMAND_BUFFER_USAGE::SIMULTANEOUS_USE);
+            inThisCb = 0;
+        }
+        ++inThisCb;
 
-        node->run(cmdBuffer_);
+        if (profileTarget)
+            profiler_->beginNode(cb, node);
+
+        node->run(cb);
 
         if (profileTarget)
-            profiler_->endNode(cmdBuffer_);
+            profiler_->endNode(cb);
 
         // Release transient bindings so their pooled buffers can be reused.
         for (auto& [name, slot] : node->slots_)
@@ -517,8 +536,19 @@ void NeuralNet::recordCommands(const TensorRefDict& outputs)
         }
     }
 
-    profiler_->endRecord(cmdBuffer_);
-    cmdBuffer_.end();
+    profiler_->endRecord(cb);   // cb is cmdBuffer_ while profiling (no split)
+    cb.end();
+}
+
+uint32_t NeuralNet::nodesPerSubmit() const
+{
+    if (const char* e = std::getenv("VAI_NODES_PER_SUBMIT"))
+        return uint32_t(std::strtoul(e, nullptr, 10));
+    if (config_.nodesPerSubmit)
+        return config_.nodesPerSubmit;
+    // Samsung Xclipse (PCI vendor 0x144D; Khronos id 0x1D6E): see NeuralNetConfig::nodesPerSubmit.
+    const uint32_t v = device_.vendorID();
+    return (v == 0x144Du || v == eva::VENDOR_ID::SAMSUNG) ? 32u : 0u;
 }
 
 

@@ -33,12 +33,15 @@ vec4 gelu(vec4 x)   { return 0.5 * x * (vec4(1.0) + erfApprox(x * 0.707106781186
 float geluTanh(float x)
 {
     const float c = 0.797884560802865355879892;   // sqrt(2/pi)
-    return 0.5 * x * (1.0 + tanh(c * (x + 0.044715 * x * x * x)));
+    // tanh's argument clamped to +-10 (tanh(10) is 1.0f already): some drivers' tanh is a
+    // ratio of exps and gives inf / inf = NaN past ~45 (Samsung Xclipse: a GELU-tanh MLP's
+    // NaN on |x| ~ 500). The result is unchanged everywhere else.
+    return 0.5 * x * (1.0 + tanh(clamp(c * (x + 0.044715 * x * x * x), -10.0, 10.0)));
 }
 vec4 geluTanh(vec4 x)
 {
     const float c = 0.797884560802865355879892;   // sqrt(2/pi)
-    return 0.5 * x * (vec4(1.0) + tanh(c * (x + 0.044715 * x * x * x)));
+    return 0.5 * x * (vec4(1.0) + tanh(clamp(c * (x + 0.044715 * x * x * x), vec4(-10.0), vec4(10.0))));   // see above
 }
 float silu(float x)    { return x / (1.0 + exp(-x)); }
 vec4 silu(vec4 x)      { return x / (vec4(1.0) + exp(-x)); }
