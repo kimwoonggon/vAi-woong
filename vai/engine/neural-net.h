@@ -283,14 +283,14 @@ struct NeuralNetConfig
     Dtype oDefaultDtype = Dtype::Fp16;
 
     // Nodes per queue submission: a forward is recorded into several command
-    // buffers of at most this many nodes, submitted one after another (the
-    // queue keeps their order; the nodes' barriers reach across them).
+    // buffers of at most this many nodes, submitted one after another in order.
     // 0 = the device's default: one command buffer, except on Samsung Xclipse,
-    // whose driver corrupts whole output tiles once one submission has run for
-    // about 1.5 s (a chain of Linear layers in one command buffer goes wrong past
-    // ~160 layers at ~1.5 s, and is exact in submissions of ~0.9 s). Overridden by
-    // VAI_NODES_PER_SUBMIT. Ignored while the profiler records (its queries
-    // live in one command buffer).
+    // where it is 1. That driver gives wrong results at random when two nodes
+    // share a command buffer, even with a full memory barrier between them
+    // (SAM 3D Objects on Samsung Xclipse: 2 or 4 nodes a submission give a
+    // different object every run, 1 gives the Mac's every run, at the same speed).
+    // Overridden by VAI_NODES_PER_SUBMIT. Ignored while the profiler records (its
+    // queries live in one command buffer).
     uint32_t nodesPerSubmit = 0;
 };
 

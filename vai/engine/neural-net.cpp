@@ -548,7 +548,7 @@ uint32_t NeuralNet::nodesPerSubmit() const
         return config_.nodesPerSubmit;
     // Samsung Xclipse (PCI vendor 0x144D; Khronos id 0x1D6E): see NeuralNetConfig::nodesPerSubmit.
     const uint32_t v = device_.vendorID();
-    return (v == 0x144Du || v == eva::VENDOR_ID::SAMSUNG) ? 32u : 0u;
+    return (v == 0x144Du || v == eva::VENDOR_ID::SAMSUNG) ? 1u : 0u;
 }
 
 

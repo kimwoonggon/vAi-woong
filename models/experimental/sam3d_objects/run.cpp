@@ -146,10 +146,10 @@ SsInput loadInput(const std::string& dir)
 
 std::vector<float> normal(size_t n, std::mt19937& rng)
 {
-    std::normal_distribution<float> nd(0.0f, 1.0f);
+    PortableNormal nd(rng);   // the same noise for a seed on every platform
     std::vector<float> v(n);
     for (float& x : v)
-        x = nd(rng);
+        x = nd();
     return v;
 }
 

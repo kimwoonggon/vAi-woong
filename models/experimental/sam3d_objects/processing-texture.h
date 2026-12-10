@@ -94,6 +94,34 @@ inline VoxelTables voxelTables(const std::vector<Coord>& coords, const TextureCo
     return t;
 }
 
+// N(0, 1) draws that are the same on every platform for a seed: std::mt19937 is fully
+// specified, std::normal_distribution is not (macOS and Android libc++ give different
+// noise for one seed, so one seed gave two different objects). Box-Muller on two
+// 32-bit draws, both values of a pair used.
+struct PortableNormal
+{
+    std::mt19937& rng;
+    float spare = 0.0f;
+    bool hasSpare = false;
+
+    explicit PortableNormal(std::mt19937& r) : rng(r) {}
+
+    float operator()()
+    {
+        if (hasSpare)
+        {
+            hasSpare = false;
+            return spare;
+        }
+        const double u1 = (double(rng()) + 1.0) / 4294967296.0;   // (0, 1]
+        const double u2 = double(rng()) / 4294967296.0;           // [0, 1)
+        const double r = std::sqrt(-2.0 * std::log(u1)), a = 6.283185307179586 * u2;
+        spare = float(r * std::sin(a));
+        hasSpare = true;
+        return float(r * std::cos(a));
+    }
+};
+
 // The golden noise rows of the voxels both sets share; the others (a voxel set that is
 // not the golden's) drawn from N(0, 1) with a fixed seed. Returns how many matched.
 inline size_t noiseForVoxels(const std::vector<Coord>& coords, const std::vector<Coord>& goldenCoords,
@@ -103,14 +131,14 @@ inline size_t noiseForVoxels(const std::vector<Coord>& coords, const std::vector
     for (size_t i = 0; i < goldenCoords.size(); ++i)
         at.emplace(goldenCoords[i], i);
     std::mt19937 rng(20251209u);
-    std::normal_distribution<float> normal;
+    PortableNormal normal(rng);
     out.assign(coords.size() * channels, 0.0f);
     size_t matched = 0;
     for (size_t n = 0; n < coords.size(); ++n)
     {
         const auto it = at.find(coords[n]);
         for (uint32_t c = 0; c < channels; ++c)
-            out[n * channels + c] = it != at.end() ? goldenNoise[it->second * channels + c] : normal(rng);
+            out[n * channels + c] = it != at.end() ? goldenNoise[it->second * channels + c] : normal();
         matched += it != at.end();
     }
     return matched;
